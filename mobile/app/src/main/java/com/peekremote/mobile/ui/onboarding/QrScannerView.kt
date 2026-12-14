@@ -38,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,12 +54,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
-import com.google.zxing.MultiFormatReader
-import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.common.HybridBinarizer
 import com.peekremote.mobile.ui.theme.PeekColors
 import java.util.concurrent.Executors
 
@@ -134,12 +129,13 @@ fun QrScannerView(
     }
 
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
-    val reader = remember {
-        MultiFormatReader().apply {
-            setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
-        }
-    }
+    val decoder = remember { QrDecoder() }
+    // The analyzer is created once inside the AndroidView factory; read the
+    // latest values through these so it never acts on stale parameters.
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentOnQrDetected by rememberUpdatedState(onQrDetected)
     var lastHitTime by remember { mutableStateOf(0L) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(Unit) {
         onDispose { analyzerExecutor.shutdown() }
@@ -179,32 +175,24 @@ fun QrScannerView(
 
                         analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
                             try {
-                                if (!enabled) return@setAnalyzer
+                                if (!currentEnabled) return@setAnalyzer
                                 val now = System.currentTimeMillis()
                                 if (now - lastHitTime < 1400L) return@setAnalyzer
 
                                 val plane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
-                                val buf = plane.buffer
+                                val buf = plane.buffer.duplicate().apply { rewind() }
                                 val bytes = ByteArray(buf.remaining())
                                 buf.get(bytes)
 
-                                val w = imageProxy.width
-                                val h = imageProxy.height
-                                val source = PlanarYUVLuminanceSource(
-                                    bytes, w, h, 0, 0, w, h, false
+                                val text = decoder.decode(
+                                    bytes,
+                                    imageProxy.width,
+                                    imageProxy.height,
+                                    plane.rowStride,
                                 )
-                                val bitmap = BinaryBitmap(HybridBinarizer(source))
-                                val result = try {
-                                    reader.decodeWithState(bitmap)
-                                } catch (_: Exception) {
-                                    null
-                                } finally {
-                                    reader.reset()
-                                }
-                                val text = result?.text?.trim()
                                 if (!text.isNullOrBlank()) {
                                     lastHitTime = now
-                                    previewView.post { onQrDetected(text) }
+                                    previewView.post { currentOnQrDetected(text) }
                                 }
                             } finally {
                                 imageProxy.close()
@@ -218,7 +206,9 @@ fun QrScannerView(
                             preview,
                             analysis,
                         )
-                    } catch (_: Exception) {
+                        cameraError = null
+                    } catch (e: Exception) {
+                        cameraError = e.message ?: "Camera unavailable"
                     }
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView
@@ -271,6 +261,20 @@ fun QrScannerView(
                 start = Offset(left + 8f, y),
                 end = Offset(right - 8f, y),
                 strokeWidth = 1.5.dp.toPx(),
+            )
+        }
+
+        cameraError?.let { msg ->
+            Text(
+                text = "Camera error: $msg. Use URL + PIN instead.",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = PeekColors.Danger,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .background(Color.Black.copy(alpha = 0.8f))
+                    .padding(12.dp),
             )
         }
     }
