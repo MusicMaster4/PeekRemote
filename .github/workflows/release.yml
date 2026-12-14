@@ -216,10 +216,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # electron-builder does not derive a channel from "-testing.N", so
+          # name it explicitly: testing builds ship testing.yml / testing-mac.yml,
+          # which is what the testing desktop updater (autoUpdater.channel) reads.
+          CHANNEL_ARGS=""
+          if [ "${{ needs.version.outputs.channel }}" = "testing" ]; then
+            CHANNEL_ARGS="-c.publish.channel=testing"
+          fi
           if [ "${{ needs.version.outputs.publish }}" = "true" ]; then
-            npx electron-builder --publish always
+            npx electron-builder --publish always $CHANNEL_ARGS
           else
-            npx electron-builder --publish never
+            npx electron-builder --publish never $CHANNEL_ARGS
           fi
 
       - name: Upload installers (test builds)
