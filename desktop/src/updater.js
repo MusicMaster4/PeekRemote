@@ -24,9 +24,11 @@ function setupUpdater(getWindow) {
     autoUpdater.allowPrerelease = true;
     autoUpdater.channel = "testing";
   } else {
+    // Leave `channel` at its default ("latest"): assigning it would also flip
+    // allowDowngrade on, which could roll stable users back to older builds.
     autoUpdater.allowPrerelease = false;
-    autoUpdater.channel = "latest";
   }
+  autoUpdater.allowDowngrade = false;
 
   let status = { state: "idle" };
   let availableInfo = null;
