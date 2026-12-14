@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 
 # app.config validates the PIN while importing settings. Keep tests independent
@@ -51,7 +53,15 @@ class InputPayloadTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "nt", "Windows SendInput batching is Windows-only")
-class WindowsTextBatchTests(unittest.TestCase):
+class WindowsInputTests(unittest.TestCase):
+    def test_native_left_flags(self) -> None:
+        with patch.object(remote_input, "_win_mouse_event") as send:
+            remote_input.set_left_button(True)
+            remote_input.set_left_button(False)
+            self.assertEqual(send.call_args_list, [
+                call(remote_input._MOUSEEVENTF_LEFTDOWN), call(remote_input._MOUSEEVENTF_LEFTUP),
+            ])
+
     def test_unicode_text_is_batched_without_losing_surrogates(self) -> None:
         batches = []
 
@@ -77,6 +87,82 @@ class WindowsTextBatchTests(unittest.TestCase):
             for i in range(0, len(text.encode("utf-16-le")), 2)
         ]
         self.assertEqual(units, expected)
+
+
+class TouchpadHoldTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.socket = Mock(headers={"authorization": "Bearer fixture"})
+        self.socket.accept = AsyncMock()
+        self.socket.send_text = AsyncMock()
+        self.socket.send_bytes = AsyncMock()
+        self.events = Mock()
+        for target, attr, value in (
+            (main, "_current_session", lambda _: object()),
+            (main, "_left_hold", main._LeftHold()),
+            (main, "input_lock", asyncio.Lock()),
+            (main, "capture_lock", asyncio.Lock()),
+            (main, "_monitor_xy", lambda x, y, monitor: (x + 1920, y)),
+            (live.LiveEncoder, "capture", lambda *_: None),
+            (remote_input, "set_left_button", self.events.button),
+            (remote_input, "move", self.events.move),
+        ):
+            self.enterContext(patch.object(target, attr, value))
+
+    async def stream(self, *commands) -> None:
+        self.socket.receive_text = AsyncMock(side_effect=[
+            *(json.dumps(command) for command in commands),
+            main.WebSocketDisconnect(),
+        ])
+        await main.live_screen(self.socket, monitor=2, level=2, fps=24, proto=2)
+        self.assertIsNone(main._left_hold.owner)
+
+    async def test_hold_moves_before_release_without_extra_click(self) -> None:
+        await self.stream(
+            {"t": "in", "id": 1, "action": "mouse_down", "x": 10, "y": 20},
+            {"t": "hold_alive"},
+            {"t": "in", "action": "move", "x": 30, "y": 40},
+            {"t": "in", "action": "mouse_up"},
+            {"t": "in", "action": "mouse_up"},
+        )
+        self.assertEqual(self.events.mock_calls, [
+            call.move(1930, 20), call.button(True), call.move(1950, 40), call.button(False)
+        ])
+        self.assertEqual(json.loads(self.socket.send_text.await_args.args[0]), {"t": "in_ok", "id": 1})
+
+    async def test_disconnect_releases_held_button(self) -> None:
+        await self.stream({"t": "in", "action": "mouse_down", "x": 5, "y": 6})
+        self.assertEqual(self.events.button.call_args_list, [call(True), call(False)])
+
+    async def test_only_owner_can_drag_or_release_and_lease_expires(self) -> None:
+        hold = main._left_hold
+        move = main.InputRequest(action="move", x=8, y=9)
+        await hold.press(self.socket, move)
+        other = Mock()
+        hold.release(other)
+        with self.assertRaises(ValueError):
+            await main._run_input(move, other)
+        with self.assertRaises(ValueError):
+            await hold.press(other, move)
+        self.assertIs(hold.owner, self.socket)
+        first = hold.timer
+        with patch.object(main, "HOLD_TIMEOUT_SECONDS", 0.02):
+            hold.renew(self.socket)
+        self.assertTrue(first.cancelled())
+        await asyncio.sleep(0.08)
+        self.assertIsNone(hold.owner)
+        self.assertEqual(self.events.button.call_args_list, [call(True), call(False)])
+
+    async def test_monitor_switch_releases_before_subsequent_input(self) -> None:
+        await self.stream(
+            {"t": "in", "action": "mouse_down", "x": 10, "y": 20},
+            {"t": "cfg", "monitor": 1},
+            {"t": "in", "action": "mouse_down", "x": 11, "y": 21},
+        )
+        self.assertEqual(self.events.button.call_args_list, [call(True), call(False)] * 2)
+
+    def test_stateless_http_cannot_start_a_hold(self) -> None:
+        with self.assertRaises(ValidationError):
+            main.InputRequest(action="mouse_down", x=8, y=9)
 
 
 class LiveProtocolV2Tests(unittest.TestCase):

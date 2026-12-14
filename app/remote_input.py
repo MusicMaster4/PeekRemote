@@ -337,6 +337,20 @@ def move(x: int, y: int) -> None:
     mouse.position = _clamp_xy(x, y)
 
 
+def set_left_button(pressed: bool) -> None:
+    """Change the left button state without repositioning the pointer."""
+    _require()
+    if _IS_WINDOWS:
+        down, up = _WIN_MOUSE_BUTTON_FLAGS["left"]
+        _win_mouse_event(down if pressed else up)
+        return
+    mouse, _ = _controllers()
+    if pressed:
+        mouse.press(Button.left)
+    else:
+        mouse.release(Button.left)
+
+
 def click(x: int, y: int, button: str = "left", double: bool = False) -> None:
     _require()
     if _IS_WINDOWS:

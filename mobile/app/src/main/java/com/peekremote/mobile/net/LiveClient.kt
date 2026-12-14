@@ -74,6 +74,11 @@ class LiveClient(
     private val _privacy = MutableStateFlow(false)
     val privacy: StateFlow<Boolean> = _privacy.asStateFlow()
 
+    private val _holdFeedback = MutableSharedFlow<Boolean>(extraBufferCapacity = 1)
+    val holdFeedback: SharedFlow<Boolean> = _holdFeedback.asSharedFlow()
+    private var holdId: Int? = null
+    private var holdKeepAlive: Job? = null
+
     private val _authExpired = MutableSharedFlow<Unit>(replay = 1)
     val authExpired: SharedFlow<Unit> = _authExpired.asSharedFlow()
 
@@ -126,6 +131,7 @@ class LiveClient(
     @Synchronized
     fun pause() {
         if (!active) return
+        endLeftHold()
         active = false
         reconnectJob?.cancel()
         reconnectJob = null
@@ -141,6 +147,7 @@ class LiveClient(
             start()
             return
         }
+        endLeftHold()
         reconnectJob?.cancel()
         val old = socket
         socket = null
@@ -158,6 +165,7 @@ class LiveClient(
     }
 
     fun updateConfig(newMonitor: Int = monitorId, newResolution: String = resolution, newFps: Int = fps) {
+        if (newMonitor != monitorId) endLeftHold()
         monitorId = newMonitor
         resolution = newResolution
         fps = newFps
@@ -189,6 +197,33 @@ class LiveClient(
 
     fun readClipboardNow() {
         sendJson(JSONObject().put("t", "clip_read"))
+    }
+
+    @Synchronized
+    fun beginLeftHold(x: Int, y: Int): Boolean {
+        val ws = socket ?: return false
+        if (holdId != null) return false
+        val id = inputId.getAndIncrement()
+        val down = JSONObject().put("t", "in").put("id", id).put("action", "mouse_down")
+            .put("monitor_id", monitorId).put("x", x).put("y", y)
+        if (!ws.send(down.toString())) return false
+        holdId = id
+        holdKeepAlive = scope.launch {
+            while (isActive) {
+                delay(1000)
+                if (!ws.send("""{"t":"hold_alive"}""")) break
+            }
+        }
+        return true
+    }
+
+    @Synchronized
+    fun endLeftHold() {
+        if (holdId == null) return
+        holdId = null
+        holdKeepAlive?.cancel()
+        holdKeepAlive = null
+        sendJson(JSONObject().put("t", "in").put("action", "mouse_up"))
     }
 
     fun sendInput(payload: JSONObject): Boolean {
@@ -262,6 +297,14 @@ class LiveClient(
                 try {
                     val obj = JSONObject(text)
                     when (obj.optString("t")) {
+                        "in_ok", "in_err" -> synchronized(this@LiveClient) {
+                            // A late reply from an earlier gesture must not vibrate the phone.
+                            if (socket === webSocket && holdId == obj.optInt("id")) {
+                                val accepted = obj.optString("t") == "in_ok"
+                                if (!accepted) endLeftHold()
+                                _holdFeedback.tryEmit(accepted)
+                            }
+                        }
                         "clip" -> {
                             if (obj.optBoolean("enabled", false)) {
                                 val clipText = obj.optString("text", "")
@@ -299,6 +342,7 @@ class LiveClient(
         // stream, drop the current session, or overwrite its connection status.
         if (socket !== source) return
         socket = null
+        endLeftHold()
         if (unauthorized) {
             active = false
             _telemetry.value = LiveTelemetry(statusText = "Device removed or unauthorized", isError = true)

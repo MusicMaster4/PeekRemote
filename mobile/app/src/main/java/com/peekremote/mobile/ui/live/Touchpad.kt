@@ -1,5 +1,6 @@
 package com.peekremote.mobile.ui.live
 
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -55,11 +56,15 @@ internal fun Touchpad(
     onMove: (Offset, Boolean) -> Unit,
     onClick: (String) -> Unit,
     onScroll: (Int) -> Unit,
+    onHold: () -> Boolean,
+    onRelease: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val height = windowHeightDp()
     val compact = height < 480
     val padHeight = if (compact) (height * .25f).dp else (height * .26f).dp.coerceIn(112.dp, 252.dp)
+    val hold by rememberUpdatedState(onHold)
+    val release by rememberUpdatedState(onRelease)
     val move by rememberUpdatedState(onMove)
     val scroll by rememberUpdatedState(onScroll)
     val click by rememberUpdatedState<(String) -> Unit> {
@@ -83,48 +88,74 @@ internal fun Touchpad(
                         var wheel = 0f
                         var pending = false
                         var lastSent = 0L
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            if (event.changes.any { it.isConsumed }) break
-                            val count = event.changes.count { it.pressed }
-                            val now = event.changes.first().uptimeMillis
-                            val pan = event.calculatePan()
-                            event.changes.forEach { it.consume() }
-                            if (count == 0) {
-                                if (pending) move(Offset.Zero, true)
-                                if (!moving && fingers <= 2) {
-                                    val held = now - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
-                                    click(if (fingers == 2 || held) "right" else "left")
+                        val deadline = SystemClock.uptimeMillis() + 500L
+                        var holding = false
+                        try {
+                            while (true) {
+                                val event = if (!moving && fingers == 1) {
+                                    // Keep one deadline across small finger tremors. A stationary
+                                    // touch may deliver no further events before the timeout.
+                                    val remaining = deadline - SystemClock.uptimeMillis()
+                                    withTimeoutOrNull(remaining) { awaitPointerEvent() }
+                                } else {
+                                    awaitPointerEvent()
                                 }
-                                break
-                            }
-                            // Lifting one finger after scrolling must never move the cursor or click.
-                            if (count > fingers) {
-                                if (pending) move(Offset.Zero, true)
-                                pending = false
-                                fingers = count
+                                if (event == null) {
+                                    if (!hold()) break
+                                    holding = true
+                                    moving = true
+                                    delta = Offset.Zero
+                                    continue
+                                }
+                                if (event.changes.any { it.isConsumed }) break
+                                val count = event.changes.count { it.pressed }
+                                val now = event.changes.first().uptimeMillis
+                                val pan = event.calculatePan()
+                                event.changes.forEach { it.consume() }
+                                if (holding && (count > 1 || count == 0)) {
+                                    val pointer = event.changes.firstOrNull { it.id == down.id }
+                                    val last = if (pointer != null) pointer.position - pointer.previousPosition else Offset.Zero
+                                    if (pending || last != Offset.Zero) move(last, true)
+                                    break
+                                }
+                                if (count == 0) {
+                                    if (pending) move(Offset.Zero, true)
+                                    if (!moving && fingers <= 2) {
+                                        click(if (fingers == 2) "right" else "left")
+                                    }
+                                    break
+                                }
+                                // Lifting one finger after scrolling must never move the cursor or click.
+                                if (count > fingers) {
+                                    if (pending) move(Offset.Zero, true)
+                                    pending = false
+                                    fingers = count
+                                    delta = Offset.Zero
+                                    continue
+                                }
+                                if (count != fingers || count > 2) continue
+                                delta += pan
+                                if (!moving && delta.getDistance() <= viewConfiguration.touchSlop) continue
+                                moving = true
+                                if (count == 1) {
+                                    // Update the local preview at touch rate. Bound network traffic to ~30 Hz.
+                                    val send = now - lastSent >= 33L
+                                    move(delta, send)
+                                    pending = !send
+                                    if (send) lastSent = now
+                                } else {
+                                    wheel += delta.y
+                                    val ticks = (wheel / step).toInt().coerceIn(-100, 100)
+                                    if (ticks != 0) {
+                                        scroll(ticks)
+                                        wheel -= ticks * step
+                                    }
+                                }
                                 delta = Offset.Zero
-                                continue
                             }
-                            if (count != fingers || count > 2) continue
-                            delta += pan
-                            if (!moving && delta.getDistance() <= viewConfiguration.touchSlop) continue
-                            moving = true
-                            if (count == 1) {
-                                // Update the local preview at touch rate. Bound network traffic to ~30 Hz.
-                                val send = now - lastSent >= 33L
-                                move(delta, send)
-                                pending = !send
-                                if (send) lastSent = now
-                            } else {
-                                wheel += delta.y
-                                val ticks = (wheel / step).toInt().coerceIn(-100, 100)
-                                if (ticks != 0) {
-                                    scroll(ticks)
-                                    wheel -= ticks * step
-                                }
-                            }
-                            delta = Offset.Zero
+                        } finally {
+                            // Includes cancellation, leaving the pad and interrupted gestures.
+                            if (holding) release()
                         }
                     }
                 }

@@ -604,9 +604,63 @@ def _invalidate_screenshot_cache() -> None:
     latest_screenshot_at = 0.0
 
 
-async def _run_input(payload: InputRequest) -> None:
+HOLD_TIMEOUT_SECONDS = 4.0
+
+
+class _LeftHold:
+    """The desktop has one left button. Only its owning live socket may drag it."""
+
+    def __init__(self) -> None:
+        self.owner: WebSocket | None = None
+        self.timer: asyncio.TimerHandle | None = None
+
+    def renew(self, socket: WebSocket) -> None:
+        if socket is not self.owner:
+            return
+        if self.timer:
+            self.timer.cancel()
+        # Android refreshes once a second, including while the finger is still.
+        self.timer = asyncio.get_running_loop().call_later(HOLD_TIMEOUT_SECONDS, self.release, socket)
+
+    def release(self, socket: WebSocket, retries: int = 2) -> None:
+        if socket is not self.owner:
+            return
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+        try:
+            remote_input.set_left_button(False)
+        except remote_input.InputUnavailable:
+            # A transient OS rejection should not leave the desktop locked.
+            logger.warning("Mouse release failed", exc_info=True)
+            if retries:
+                self.timer = asyncio.get_running_loop().call_later(0.25, self.release, socket, retries - 1)
+                return
+        self.owner = None
+        _invalidate_screenshot_cache()
+
+    async def press(self, socket: WebSocket, position: InputRequest) -> None:
+        async with input_lock:
+            if self.owner is not None:
+                raise ValueError("Mouse already held.")
+            await run_in_threadpool(_perform_input, position)
+            # No suspension between injecting down and registering its cleanup.
+            remote_input.set_left_button(True)
+            self.owner = socket
+            self.renew(socket)
+            _invalidate_screenshot_cache()
+
+
+_left_hold = _LeftHold()
+
+
+async def _run_input(payload: InputRequest, socket: WebSocket | None = None) -> None:
     """Serialize rapid mobile commands and invalidate the old screen frame."""
     async with input_lock:
+        if _left_hold.owner is not None and payload.action in ("move", "click", "drag", "scroll"):
+            if socket is not _left_hold.owner or payload.action != "move":
+                raise ValueError("Mouse already held.")
+            _left_hold.renew(socket)
         await run_in_threadpool(_perform_input, payload)
         _invalidate_screenshot_cache()
 
@@ -1162,8 +1216,15 @@ async def live_screen(
 
     async def run_ws_input(msg_id: object, raw_payload: dict) -> None:
         try:
-            payload = InputRequest(**raw_payload)
-            await _run_input(payload)
+            # A hold must be tied to a live connection. Never expose it via HTTP.
+            action = raw_payload.get("action")
+            if action == "mouse_down":
+                position = InputRequest(**{**raw_payload, "action": "move"})
+                await _left_hold.press(socket, position)
+            elif action == "mouse_up":
+                _left_hold.release(socket)
+            else:
+                await _run_input(InputRequest(**raw_payload), socket)
             wake_capture.set()
             # Trigger a quick second capture ~70ms later to catch UI animations
             # triggered by clicks/keys without delaying the first response.
@@ -1236,12 +1297,19 @@ async def live_screen(
                     msg_id = msg.get("id")
                     body = {k: v for k, v in msg.items() if k not in ("t", "id")}
                     body.setdefault("monitor_id", cfg["monitor"])
+                    # Keep press, movement and release ordered, even on a quick flick.
+                    if body.get("action") in ("mouse_down", "mouse_up") or _left_hold.owner is socket:
+                        await run_ws_input(msg_id, body)
+                        continue
                     task = asyncio.create_task(run_ws_input(msg_id, body))
                     input_tasks.add(task)
                     task.add_done_callback(lambda t: input_tasks.discard(t))
+                elif kind == "hold_alive":
+                    _left_hold.renew(socket)
                 elif kind == "cfg":
                     new_mon = msg.get("monitor")
                     if isinstance(new_mon, int) and 1 <= new_mon <= 64 and new_mon != cfg["monitor"]:
+                        _left_hold.release(socket)
                         cfg["monitor"] = new_mon
                         encoder.reset()
                     new_res = msg.get("resolution")
@@ -1355,21 +1423,16 @@ async def live_screen(
     reader = asyncio.create_task(reader_loop())
     sender = asyncio.create_task(sender_loop())
     try:
-        done, pending_tasks = await asyncio.wait(
-            {reader, sender}, return_when=asyncio.FIRST_COMPLETED
-        )
+        await asyncio.wait({reader, sender}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
         stop_event.set()
         slot_event.set()
         wake_capture.set()
-        for task in pending_tasks:
+        for task in (reader, sender, *input_tasks):
             task.cancel()
-        await asyncio.gather(*pending_tasks, return_exceptions=True)
-        for task in list(input_tasks):
-            task.cancel()
-        if input_tasks:
-            await asyncio.gather(*input_tasks, return_exceptions=True)
-    finally:
-        pass
+        # Also runs on lost connections, revoked sessions and task cancellation.
+        _left_hold.release(socket)
+        await asyncio.gather(reader, sender, *input_tasks, return_exceptions=True)
 
 
 # HTTP middleware does not rewrite WebSocket paths. Accept the prefix both

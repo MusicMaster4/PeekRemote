@@ -140,6 +140,8 @@ fun ControlDock(
     onScroll: (Int) -> Unit,
     onPadMove: (Offset, Boolean) -> Unit,
     onPadClick: (String) -> Unit,
+    onPadHold: () -> Boolean,
+    onPadRelease: () -> Unit,
     padEnabled: Boolean,
     tab: String,
     onTabChange: (String) -> Unit,
@@ -258,7 +260,7 @@ fun ControlDock(
                         }
 
                         if (mouseAction == "touchpad") {
-                            Touchpad(padEnabled, onPadMove, onPadClick, onScroll)
+                            Touchpad(padEnabled, onPadMove, onPadClick, onScroll, onPadHold, onPadRelease)
                             return@Column
                         }
 

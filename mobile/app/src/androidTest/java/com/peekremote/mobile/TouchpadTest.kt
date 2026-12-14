@@ -1,7 +1,11 @@
 package com.peekremote.mobile
 
 import android.graphics.Color
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
@@ -14,7 +18,6 @@ import androidx.compose.ui.test.swipe
 import com.peekremote.mobile.data.LivePreferences
 import com.peekremote.mobile.data.SavedHost
 import com.peekremote.mobile.ui.live.LiveScreen
-import com.peekremote.mobile.ui.theme.PeekRemoteTheme
 import com.peekremote.mobile.updater.UpdateState
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -36,7 +39,13 @@ class TouchpadTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun tapUsesTheLastPositionSentBySwipe() {
+    fun touchpadSendsClicksScrollAndHeldDragInOrder() {
+        val haptics = CopyOnWriteArrayList<HapticFeedbackType>()
+        val feedback = object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                haptics.add(hapticFeedbackType)
+            }
+        }
         val inputs = CopyOnWriteArrayList<JSONObject>()
         val acknowledged = AtomicBoolean()
         val frame = framePacket(320, 180, Color.BLUE).toByteString()
@@ -50,6 +59,9 @@ class TouchpadTest {
                 if (text.startsWith("{")) {
                     val message = JSONObject(text)
                     if (message.optString("t") == "in") inputs.add(message)
+                    if (message.optString("action") == "mouse_down") {
+                        webSocket.send(JSONObject().put("t", "in_ok").put("id", message.getInt("id")).toString())
+                    }
                 }
             }
 
@@ -71,7 +83,7 @@ class TouchpadTest {
             val visible = mutableStateOf(true)
             compose.setContent {
                 if (visible.value) {
-                    PeekRemoteTheme {
+                    CompositionLocalProvider(LocalHapticFeedback provides feedback) {
                         LiveScreen(
                             host = host, allHosts = listOf(host), initialMonitors = emptyList(),
                             prefs = LivePreferences(), updateState = UpdateState.Idle,
@@ -126,6 +138,48 @@ class TouchpadTest {
                 assertTrue(inputs.any { it.getString("action") == "scroll" && it.getInt("dy") > 0 })
                 assertEquals(1, inputs.count { it.getString("action") == "click" })
                 assertTrue(inputs.none { it.getString("action") == "move" })
+
+                inputs.clear()
+                haptics.clear()
+                pad.performTouchInput { down(center) }
+                compose.mainClock.advanceTimeBy(300)
+                assertTrue(inputs.isEmpty())
+                compose.mainClock.advanceTimeBy(250)
+                compose.waitUntil(3_000) { haptics.isNotEmpty() }
+                assertEquals(listOf(HapticFeedbackType.LongPress), haptics.toList())
+                assertEquals("mouse_down", inputs.single().getString("action"))
+                pad.performTouchInput {
+                    moveTo(center - Offset(width * .12f, 0f))
+                    moveTo(center - Offset(width * .20f, 0f), delayMillis = 5)
+                    up()
+                }
+                compose.waitUntil(3_000) { inputs.last().optString("action") == "mouse_up" }
+                assertTrue(inputs.size >= 3)
+                assertTrue(inputs.drop(1).dropLast(1).all { it.getString("action") == "move" })
+                assertTrue(inputs[inputs.lastIndex - 1].getInt("x") < inputs.first().getInt("x"))
+                assertEquals(1, haptics.size)
+
+                // Cancellation (e.g. the OS takes over the gesture) must release too.
+                inputs.clear()
+                pad.performTouchInput { down(center) }
+                compose.mainClock.advanceTimeBy(550)
+                compose.waitUntil(3_000) { inputs.isNotEmpty() }
+                pad.performTouchInput { cancel() }
+                compose.waitUntil(3_000) { inputs.size >= 2 }
+                assertEquals(listOf("mouse_down", "mouse_up"), inputs.map { it.getString("action") })
+
+                // A second finger during a hold must not turn the release into a right click.
+                inputs.clear()
+                pad.performTouchInput { down(0, center) }
+                compose.mainClock.advanceTimeBy(550)
+                compose.waitUntil(3_000) { inputs.isNotEmpty() }
+                pad.performTouchInput {
+                    down(1, center + Offset(width * .2f, 0f))
+                    up(1)
+                    up(0)
+                }
+                compose.waitUntil(3_000) { inputs.size >= 2 }
+                assertEquals(listOf("mouse_down", "mouse_up"), inputs.map { it.getString("action") })
             } finally {
                 compose.runOnIdle { visible.value = false }
                 compose.waitForIdle()

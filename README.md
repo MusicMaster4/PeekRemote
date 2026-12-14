@@ -104,8 +104,10 @@ You can re-run this guide anytime from **Settings → Re-run setup**.
 
 On Android, open **Controls → Mouse → Touchpad**. Slide one finger on the
 lower pad to move the pointer. The magnified view above the pad shows where
-the click will land. Tap once for a left click, tap with two fingers or hold
-for a right click, and slide two fingers vertically to scroll. Pinch the
+the click will land. Tap once for a left click. To drag, hold one finger still
+for half a second until the phone vibrates, move it, then lift to release.
+Update both the Android and desktop apps to use this gesture. Tap with two
+fingers for a right click or slide them vertically to scroll. Pinch the
 remote screen to zoom. Select **Click** or **Drag** to return to precision aim.
 
 The QR refreshes on a timer for safety. If it expires, tap **New QR** or just

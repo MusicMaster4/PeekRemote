@@ -253,6 +253,13 @@ fun LiveScreen(
         }
     }
 
+    LaunchedEffect(client) {
+        client.holdFeedback.collect { accepted ->
+            if (accepted) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            else showToast("Cannot hold. Check the PC app is up to date.")
+        }
+    }
+
     // Collect auth expiration
     LaunchedEffect(client) {
         client.authExpired.collect { onAuthExpired() }
@@ -822,9 +829,15 @@ fun LiveScreen(
                     hostOs = host.hostOs,
                     tab = tab,
                     onTabChange = { tab = it },
-                    padEnabled = liveEnabled && telemetry.connected && frameState.bitmap != null &&
+                    padEnabled = touchpad && !showOptions && !showSessions &&
+                        liveEnabled && telemetry.connected && frameState.bitmap != null &&
                         frameState.monitorId == monitorId,
                     onPadMove = ::moveTouchpad,
+                    onPadHold = {
+                        val xy = fractionToMonitorXY(aimFx, aimFy)
+                        xy != null && client.beginLeftHold(xy.first, xy.second)
+                    },
+                    onPadRelease = client::endLeftHold,
                     onPadClick = { button -> sendClickAt(aimFx, aimFy, button, false) },
                     mouseAction = mouseAction,
                     onMouseActionChange = { mouseAction = it },
