@@ -29,9 +29,8 @@ class QrDecoder {
     fun decode(luma: ByteArray, width: Int, height: Int, rowStride: Int): String? {
         if (width <= 0 || height <= 0 || rowStride < width) return null
         // The last row may be unpadded, so require only what we actually read.
-        if (luma.size < rowStride * (height - 1) + width) return null
-        val data = if (luma.size >= rowStride * height) luma else luma.copyOf(rowStride * height)
-        val source = PlanarYUVLuminanceSource(data, rowStride, height, 0, 0, width, height, false)
+        if (luma.size < rowStride.toLong() * (height - 1) + width) return null
+        val source = PlanarYUVLuminanceSource(luma, rowStride, height, 0, 0, width, height, false)
         return tryDecode(source) ?: tryDecode(source.invert())
     }
 

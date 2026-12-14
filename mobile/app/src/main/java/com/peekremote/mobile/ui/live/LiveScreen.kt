@@ -2,10 +2,10 @@ package com.peekremote.mobile.ui.live
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkRequest
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -28,7 +28,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,11 +40,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.People
@@ -66,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -139,10 +142,16 @@ fun LiveScreen(
     var sessionsError by remember { mutableStateOf<String?>(null) }
 
     // Mouse control state
+    var tab by remember { mutableStateOf("mouse") }
     var mouseAction by remember { mutableStateOf("click") }
     var mouseButton by remember { mutableStateOf("left") }
     var doubleClick by remember { mutableStateOf(false) }
     var dragStart by remember { mutableStateOf<Offset?>(null) }
+
+    val touchpad = dockVisible && tab == "mouse" && mouseAction == "touchpad"
+    val compactPad = touchpad && windowHeightDp() < 480
+    val direct = prefs.directTap && !touchpad
+    val showAim = dockVisible && !direct && tab == "mouse"
 
     // Viewport transform & crosshair fractional state [0..1]
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -200,51 +209,47 @@ fun LiveScreen(
         }
     }
 
-    // Start & cleanly release LiveClient
-    DisposableEffect(client) {
-        client.start()
-        onDispose { client.close() }
-    }
-
-    // Lifecycle pause/resume for 0% background battery drain + instant wake reconnect
+    // Lifecycle observers immediately receive ON_RESUME when mounted in a resumed activity.
+    // Starting separately here used to open several competing streams at launch.
     DisposableEffect(lifecycleOwner, client) {
+        val lifecycle = lifecycleOwner.lifecycle
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> if (liveEnabled) client.forceReconnect()
+                Lifecycle.Event.ON_RESUME -> if (liveEnabled) client.start()
                 Lifecycle.Event.ON_PAUSE -> client.pause()
                 else -> {}
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    // Instant reconnect on Wi-Fi <-> Cellular network transitions
-    DisposableEffect(client) {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        lifecycle.addObserver(observer)
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        var network = cm?.activeNetwork
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                if (liveEnabled) client.forceReconnect()
+            override fun onAvailable(next: Network) {
+                if (network == next) return
+                network = next
+                if (liveEnabled && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    client.forceReconnect()
+                }
             }
         }
-        try {
-            cm?.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
-        } catch (_: Exception) {
-        }
+        runCatching { cm?.registerDefaultNetworkCallback(cb, Handler(Looper.getMainLooper())) }
         onDispose {
-            try {
-                cm?.unregisterNetworkCallback(cb)
-            } catch (_: Exception) {
-            }
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+            lifecycle.removeObserver(observer)
+            client.close()
         }
     }
 
     // Collect real-time clipboard pushes -> write directly to Android ClipboardManager
     LaunchedEffect(client) {
         client.clipboard.collect { clip ->
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("Peek Remote", clip.text))
-            showToast("Copied from PC")
+            try {
+                val cm = context.getSystemService(ClipboardManager::class.java) ?: return@collect
+                cm.setPrimaryClip(ClipData.newPlainText("Peek Remote", clip.text))
+                showToast("Copied from PC")
+            } catch (_: RuntimeException) {
+                showToast("Clipboard unavailable")
+            }
         }
     }
 
@@ -287,6 +292,7 @@ fun LiveScreen(
     }
 
     fun fractionToMonitorXY(fx: Float, fy: Float): Pair<Int, Int>? {
+        if (frameState.monitorId != monitorId || frameState.bitmap == null) return null
         val mw = if (frameState.monitorWidth > 0) frameState.monitorWidth else frameState.width
         val mh = if (frameState.monitorHeight > 0) frameState.monitorHeight else frameState.height
         if (mw <= 0 || mh <= 0) return null
@@ -323,6 +329,25 @@ fun LiveScreen(
                 put("double", dbl)
             }
         )
+    }
+
+    fun moveTouchpad(delta: Offset, send: Boolean) {
+        val (_, extent) = imageRect() ?: return
+        aimFx = (aimFx + delta.x / extent.x).coerceIn(0f, 1f)
+        aimFy = (aimFy + delta.y / extent.y).coerceIn(0f, 1f)
+        // Follow the aim through a zoomed desktop, including its edges.
+        val (x, y) = clampPan(scale, (.5f - aimFx) * extent.x, (.5f - aimFy) * extent.y)
+        panX = x
+        panY = y
+        if (!send || !telemetry.connected) return
+        val xy = fractionToMonitorXY(aimFx, aimFy) ?: return
+        // Never queue stale pointer positions as asynchronous HTTP retries.
+        client.sendInput(JSONObject().apply {
+            put("action", "move")
+            put("monitor_id", monitorId)
+            put("x", xy.first)
+            put("y", xy.second)
+        })
     }
 
     fun sendPrimaryMouseAction() {
@@ -370,26 +395,31 @@ fun LiveScreen(
             .background(PeekColors.Mount),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Main Screen Surface
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
+            val viewport =
+                Modifier
+                    .fillMaxSize()
+                    .then(when {
+                        compactPad -> Modifier.statusBarsPadding()
+                            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
+                        touchpad -> Modifier.statusBarsPadding().padding(top = 52.dp)
+                        else -> Modifier
+                    })
+                    .clipToBounds()
                     .onSizeChanged { viewportSize = it }
-                    .pointerInput(dockVisible, prefs.directTap, frameState.width, frameState.height) {
+                    .pointerInput(dockVisible, direct, showAim, touchpad, monitorId, mouseButton) {
                         var lastTapTime = 0L
                         var lastTapOffset = Offset.Zero
                         awaitEachGesture {
-                            val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            val firstDown = awaitFirstDown()
                             val downPos = firstDown.position
                             var totalMove = 0f
                             var multiTouch = false
                             var lastSingle = downPos
-                            val downAt = System.currentTimeMillis()
-                            var longPressFired = false
+                            val downAt = firstDown.uptimeMillis
 
                             while (true) {
                                 val event = awaitPointerEvent()
+                                if (event.changes.any { it.isConsumed }) return@awaitEachGesture
                                 val pressed = event.changes.filter { it.pressed }
                                 if (pressed.isEmpty()) break
 
@@ -398,6 +428,7 @@ fun LiveScreen(
                                     val z = event.calculateZoom()
                                     val p = event.calculatePan()
                                     val c = event.calculateCentroid()
+                                    if (!c.x.isFinite() || !c.y.isFinite() || !z.isFinite()) continue
                                     val nextScale = (scale * z).coerceIn(MIN_ZOOM, MAX_ZOOM)
                                     val ratio = nextScale / scale
                                     val cx = c.x - viewportSize.width / 2f
@@ -416,7 +447,7 @@ fun LiveScreen(
                                     lastSingle = cur
                                     totalMove += hypot(dx, dy)
 
-                                    if (dockVisible && !prefs.directTap) {
+                                    if (showAim && !touchpad) {
                                         // Precision relative aim joystick
                                         imageRect()?.let { (_, sz) ->
                                             if (sz.x > 0f && sz.y > 0f) {
@@ -431,35 +462,27 @@ fun LiveScreen(
                                         panX = cx
                                         panY = cy
                                         pressed.first().consume()
-                                    } else if (prefs.directTap && !longPressFired && totalMove < 18f && System.currentTimeMillis() - downAt > 460L) {
-                                        // Long press = right-click in Direct Tap mode
-                                        longPressFired = true
-                                        imageRect()?.let { (orig, sz) ->
-                                            val fx = ((cur.x - orig.x) / sz.x).coerceIn(0f, 1f)
-                                            val fy = ((cur.y - orig.y) / sz.y).coerceIn(0f, 1f)
-                                            aimFx = fx
-                                            aimFy = fy
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            sendClickAt(fx, fy, btn = "right", dbl = false)
-                                        }
                                     }
                                 }
                             }
 
                             // Handle tap release
-                            if (!multiTouch && !longPressFired && totalMove < 18f) {
-                                val now = System.currentTimeMillis()
+                            if (!multiTouch && totalMove < viewConfiguration.touchSlop) {
+                                val now = currentEvent.changes.first().uptimeMillis
                                 val isDoubleTap = (now - lastTapTime < 280L) &&
                                     hypot(downPos.x - lastTapOffset.x, downPos.y - lastTapOffset.y) < 42f
 
-                                if (prefs.directTap) {
+                                if (direct) {
                                     imageRect()?.let { (orig, sz) ->
-                                        val fx = ((downPos.x - orig.x) / sz.x).coerceIn(0f, 1f)
-                                        val fy = ((downPos.y - orig.y) / sz.y).coerceIn(0f, 1f)
+                                        val fx = (downPos.x - orig.x) / sz.x
+                                        val fy = (downPos.y - orig.y) / sz.y
+                                        if (fx !in 0f..1f || fy !in 0f..1f) return@let
                                         aimFx = fx
                                         aimFy = fy
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        sendClickAt(fx, fy, btn = mouseButton, dbl = isDoubleTap)
+                                        val held = now - downAt >= viewConfiguration.longPressTimeoutMillis
+                                        haptic.performHapticFeedback(if (held) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove)
+                                        // Each tap sends one click. The OS combines consecutive clicks.
+                                        sendClickAt(fx, fy, btn = if (held) "right" else mouseButton, dbl = false)
                                     }
                                     lastTapTime = if (isDoubleTap) 0L else now
                                     lastTapOffset = downPos
@@ -483,97 +506,102 @@ fun LiveScreen(
                                 }
                             }
                         }
-                    },
-            ) {
-                val bmp = frameState.bitmap
-                if (bmp != null && !bmp.isRecycled) {
-                    val tick = frameState.frameTick
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        // Read tick so Compose invalidates immediately on every composited delta patch
-                        if (tick < 0L) return@Canvas
-                        val rect = imageRect() ?: return@Canvas
-                        val (origin, sz) = rect
-                        drawImage(
-                            image = bmp.asImageBitmap(),
-                            dstOffset = IntOffset(origin.x.roundToInt(), origin.y.roundToInt()),
-                            dstSize = IntSize(sz.x.roundToInt().coerceAtLeast(1), sz.y.roundToInt().coerceAtLeast(1)),
-                        )
+                    }
 
-                        // Optical precision crosshair (when dock is open and in Aim mode)
-                        if (dockVisible && !prefs.directTap) {
-                            val cx = origin.x + aimFx * sz.x
-                            val cy = origin.y + aimFy * sz.y
-                            drawLine(
-                                color = PeekColors.Ink.copy(alpha = 0.45f),
-                                start = Offset(0f, cy),
-                                end = Offset(size.width, cy),
-                                strokeWidth = 1.dp.toPx(),
-                            )
-                            drawLine(
-                                color = PeekColors.Ink.copy(alpha = 0.45f),
-                                start = Offset(cx, 0f),
-                                end = Offset(cx, size.height),
-                                strokeWidth = 1.dp.toPx(),
-                            )
-                            drawCircle(
-                                color = PeekColors.Ink.copy(alpha = 0.88f),
-                                radius = 7.dp.toPx(),
-                                center = Offset(cx, cy),
-                                style = Stroke(width = 1.5.dp.toPx()),
+            Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+                Box(viewport) {
+                    val bmp = frameState.bitmap
+                    if (bmp != null && frameState.monitorId == monitorId) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val rect = imageRect() ?: return@Canvas
+                            val (origin, sz) = rect
+                            val image = bmp.asImageBitmap()
+                            drawImage(
+                                image = image,
+                                dstOffset = IntOffset(origin.x.roundToInt(), origin.y.roundToInt()),
+                                dstSize = IntSize(sz.x.roundToInt().coerceAtLeast(1), sz.y.roundToInt().coerceAtLeast(1)),
                             )
 
-                            dragStart?.let { ds ->
-                                val sx = origin.x + ds.x * sz.x
-                                val sy = origin.y + ds.y * sz.y
+                            // Optical precision crosshair (when dock is open and in Aim mode)
+                            if (showAim) {
+                                val cx = origin.x + aimFx * sz.x
+                                val cy = origin.y + aimFy * sz.y
                                 drawLine(
-                                    color = PeekColors.Ink.copy(alpha = 0.72f),
-                                    start = Offset(sx, sy),
-                                    end = Offset(cx, cy),
-                                    strokeWidth = 1.5.dp.toPx(),
+                                    color = PeekColors.Ink.copy(alpha = 0.45f),
+                                    start = Offset(0f, cy),
+                                    end = Offset(size.width, cy),
+                                    strokeWidth = 1.dp.toPx(),
+                                )
+                                drawLine(
+                                    color = PeekColors.Ink.copy(alpha = 0.45f),
+                                    start = Offset(cx, 0f),
+                                    end = Offset(cx, size.height),
+                                    strokeWidth = 1.dp.toPx(),
                                 )
                                 drawCircle(
-                                    color = PeekColors.Ink,
-                                    radius = 9.dp.toPx(),
-                                    center = Offset(sx, sy),
-                                    style = Stroke(width = 1.8.dp.toPx()),
+                                    color = PeekColors.Ink.copy(alpha = 0.25f),
+                                    radius = 7.dp.toPx(),
+                                    center = Offset(cx, cy),
+                                    style = Stroke(width = 1.5.dp.toPx()),
+                                )
+
+                                if (touchpad) {
+                                    drawClickPreview(image, Offset(aimFx, aimFy), Offset(cx, cy), sz.x)
+                                }
+
+                                dragStart?.let { ds ->
+                                    val sx = origin.x + ds.x * sz.x
+                                    val sy = origin.y + ds.y * sz.y
+                                    drawLine(
+                                        color = PeekColors.Ink.copy(alpha = 0.72f),
+                                        start = Offset(sx, sy),
+                                        end = Offset(cx, cy),
+                                        strokeWidth = 1.5.dp.toPx(),
+                                    )
+                                    drawCircle(
+                                        color = PeekColors.Ink,
+                                        radius = 9.dp.toPx(),
+                                        center = Offset(sx, sy),
+                                        style = Stroke(width = 1.8.dp.toPx()),
+                                    )
+                                }
+                            }
+
+                            // Click shockwave ripple
+                            ripple?.let { r ->
+                                val p = rippleProgress.value
+                                drawCircle(
+                                    color = PeekColors.Ink.copy(alpha = (1f - p) * 0.9f),
+                                    radius = (6f + p * 26f).dp.toPx(),
+                                    center = Offset(r.x, r.y),
+                                    style = Stroke(width = (2f * (1f - p * 0.6f)).dp.toPx()),
                                 )
                             }
                         }
-
-                        // Click shockwave ripple
-                        ripple?.let { r ->
-                            val p = rippleProgress.value
-                            drawCircle(
-                                color = PeekColors.Ink.copy(alpha = (1f - p) * 0.9f),
-                                radius = (6f + p * 26f).dp.toPx(),
-                                center = Offset(r.x, r.y),
-                                style = Stroke(width = (2f * (1f - p * 0.6f)).dp.toPx()),
+                    } else {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = PeekColors.Ink,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(28.dp),
+                            )
+                            Text(
+                                text = telemetry.statusText.uppercase(),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                letterSpacing = 1.6.sp,
+                                color = PeekColors.Muted,
                             )
                         }
                     }
-                } else {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            color = PeekColors.Ink,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(28.dp),
-                        )
-                        Text(
-                            text = telemetry.statusText.uppercase(),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            letterSpacing = 1.6.sp,
-                            color = PeekColors.Muted,
-                        )
-                    }
                 }
 
-                // Floating Top HUD
-                Column(
+                // Leave the remote desktop and magnifier clear on small screens.
+                if (!compactPad) Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
@@ -671,8 +699,7 @@ fun LiveScreen(
                         }
                     }
 
-                    // Telemetry micro-strip
-                    Row(
+                    if (!touchpad || telemetry.isError || toastText != null) Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -683,7 +710,7 @@ fun LiveScreen(
                                 if (telemetry.fps > 0) append(" · ${telemetry.fps} FPS")
                                 if (telemetry.kbps > 0) append(" · ${telemetry.kbps} KB/s")
                                 if (telemetry.isCrisp) append(" · HD")
-                                if (prefs.directTap) append(" · DIRECT")
+                                if (direct) append(" · DIRECT")
                             }
                         } else {
                             telemetry.statusText
@@ -697,7 +724,7 @@ fun LiveScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (dockVisible && !prefs.directTap) {
+                        if (showAim && !touchpad) {
                             val xy = fractionToMonitorXY(aimFx, aimFy)
                             if (xy != null) {
                                 Text(
@@ -711,7 +738,7 @@ fun LiveScreen(
                     }
 
                     // Non-intrusive update banner when a newer APK is available on this branch channel
-                    if (updateState is UpdateState.Available || updateState is UpdateState.Ready) {
+                    if (!touchpad && (updateState is UpdateState.Available || updateState is UpdateState.Ready)) {
                         val label = when (updateState) {
                             is UpdateState.Ready -> "Update v${updateState.info.version} ready · Tap to install"
                             is UpdateState.Available -> "Update v${updateState.info.version} (${updateState.info.channel}) available"
@@ -793,6 +820,12 @@ fun LiveScreen(
             ) {
                 ControlDock(
                     hostOs = host.hostOs,
+                    tab = tab,
+                    onTabChange = { tab = it },
+                    padEnabled = liveEnabled && telemetry.connected && frameState.bitmap != null &&
+                        frameState.monitorId == monitorId,
+                    onPadMove = ::moveTouchpad,
+                    onPadClick = { button -> sendClickAt(aimFx, aimFy, button, false) },
                     mouseAction = mouseAction,
                     onMouseActionChange = { mouseAction = it },
                     mouseButton = mouseButton,
@@ -850,8 +883,13 @@ fun LiveScreen(
                         )
                     },
                     onPastePhoneClipboard = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        val text = try {
+                            context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                                ?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        } catch (_: RuntimeException) {
+                            showToast("Clipboard unavailable")
+                            return@ControlDock
+                        }
                         if (text.isBlank()) {
                             showToast("Phone clipboard is empty")
                         } else {
@@ -887,6 +925,9 @@ fun LiveScreen(
                 )
             },
             onSelectMonitor = { nextMon ->
+                dragStart = null
+                aimFx = .5f
+                aimFy = .5f
                 monitorId = nextMon
                 resetZoom()
                 client.updateConfig(

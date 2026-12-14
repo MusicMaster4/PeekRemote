@@ -2,6 +2,7 @@ package com.peekremote.mobile.ui.onboarding
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,6 +12,7 @@ import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.lifecycle.awaitInstance
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -33,7 +35,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,11 +56,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.peekremote.mobile.ui.theme.PeekColors
-import java.util.concurrent.Executors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 @Composable
 fun QrScannerView(
-    enabled: Boolean,
     onQrDetected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -128,17 +133,76 @@ fun QrScannerView(
         return
     }
 
-    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
-    val decoder = remember { QrDecoder() }
-    // The analyzer is created once inside the AndroidView factory; read the
-    // latest values through these so it never acts on stale parameters.
-    val currentEnabled by rememberUpdatedState(enabled)
+    val previewView = remember(context) {
+        PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+    }
     val currentOnQrDetected by rememberUpdatedState(onQrDetected)
-    var lastHitTime by remember { mutableStateOf(0L) }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(Unit) {
-        onDispose { analyzerExecutor.shutdown() }
+    // The Activity survives switching tabs and entering the live view. Bind only
+    // while this scanner exists, including when CameraX initialization is slow.
+    LaunchedEffect(previewView, lifecycleOwner) {
+        cameraError = null
+        try {
+            val provider = ProcessCameraProvider.awaitInstance(context)
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+            val resolutionSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(1280, 720),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
+                )
+                .build()
+            val analysis = ImageAnalysis.Builder()
+                .setResolutionSelector(resolutionSelector)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+
+            val decoder = QrDecoder()
+            var lastHitTime: Long? = null
+            var bytes = ByteArray(0)
+            // CameraX can still dispatch an in-flight frame during unbind. A
+            // shared executor lets it close the image even after cancellation.
+            val executor = Dispatchers.Default.limitedParallelism(1).asExecutor()
+            try {
+                analysis.setAnalyzer(executor) { image ->
+                    try {
+                        if (!isActive) return@setAnalyzer
+                        val now = SystemClock.elapsedRealtime()
+                        if (lastHitTime?.let { now - it < 1400L } == true) return@setAnalyzer
+
+                        val plane = image.planes.firstOrNull() ?: return@setAnalyzer
+                        val buf = plane.buffer.duplicate().apply { rewind() }
+                        if (bytes.size != buf.remaining()) bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+
+                        val text = decoder.decode(bytes, image.width, image.height, plane.rowStride)
+                        if (!text.isNullOrBlank()) {
+                            lastHitTime = now
+                            launch { currentOnQrDetected(text) }
+                        }
+                    } catch (_: IllegalStateException) {
+                        // CameraX closed the image while the camera was detaching.
+                    } finally {
+                        image.close()
+                    }
+                }
+                provider.bindToLifecycle(
+                    lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis
+                )
+                awaitCancellation()
+            } finally {
+                analysis.clearAnalyzer()
+                provider.unbind(preview, analysis)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            cameraError = e.message ?: "Camera unavailable"
+        }
     }
 
     Box(
@@ -147,73 +211,7 @@ fun QrScannerView(
             .background(Color.Black)
             .border(1.dp, PeekColors.LineStrong, RoundedCornerShape(8.dp))
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                val previewView = PreviewView(ctx).apply {
-                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                }
-                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                cameraProviderFuture.addListener({
-                    try {
-                        val cameraProvider = cameraProviderFuture.get()
-                        val preview = Preview.Builder().build().also {
-                            it.surfaceProvider = previewView.surfaceProvider
-                        }
-                        val resolutionSelector = ResolutionSelector.Builder()
-                            .setResolutionStrategy(
-                                ResolutionStrategy(
-                                    Size(1280, 720),
-                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                                )
-                            )
-                            .build()
-                        val analysis = ImageAnalysis.Builder()
-                            .setResolutionSelector(resolutionSelector)
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-
-                        analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
-                            try {
-                                if (!currentEnabled) return@setAnalyzer
-                                val now = System.currentTimeMillis()
-                                if (now - lastHitTime < 1400L) return@setAnalyzer
-
-                                val plane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
-                                val buf = plane.buffer.duplicate().apply { rewind() }
-                                val bytes = ByteArray(buf.remaining())
-                                buf.get(bytes)
-
-                                val text = decoder.decode(
-                                    bytes,
-                                    imageProxy.width,
-                                    imageProxy.height,
-                                    plane.rowStride,
-                                )
-                                if (!text.isNullOrBlank()) {
-                                    lastHitTime = now
-                                    previewView.post { currentOnQrDetected(text) }
-                                }
-                            } finally {
-                                imageProxy.close()
-                            }
-                        }
-
-                        cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview,
-                            analysis,
-                        )
-                        cameraError = null
-                    } catch (e: Exception) {
-                        cameraError = e.message ?: "Camera unavailable"
-                    }
-                }, ContextCompat.getMainExecutor(ctx))
-                previewView
-            }
-        )
+        AndroidView(modifier = Modifier.fillMaxSize(), factory = { previewView })
 
         // Engraved darkroom viewfinder reticle + subtle scanning beam
         val infinite = rememberInfiniteTransition(label = "qrBeam")

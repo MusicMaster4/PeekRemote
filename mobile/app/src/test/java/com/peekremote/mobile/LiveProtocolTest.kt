@@ -69,6 +69,33 @@ class LiveProtocolTest {
         assertNull(LiveProtocol.parseV2(byteArrayOf(0x50, 0x02, 0x01)))
     }
 
+    private fun singleRectPacket(): ByteBuffer = ByteBuffer.allocate(29).apply {
+        put(LiveProtocol.MAGIC_V2.toByte()); put(LiveProtocol.VERSION_V2.toByte())
+        put(LiveProtocol.FLAG_FULL.toByte()); put(1); putShort(1)
+        putShort(1920); putShort(1080); putShort(1920); putShort(1080)
+        put(1); put(64)
+        putShort(0); putShort(0); putShort(1920); putShort(1080)
+        putInt(1); put(1)
+    }
+
+    @Test
+    fun rejectsOverflowingEmptyAndTruncatedPayloads() {
+        assertNotNull(LiveProtocol.parseV2(singleRectPacket().array()))
+        for (length in listOf(-1, 0, 2, Int.MAX_VALUE)) {
+            assertNull(LiveProtocol.parseV2(singleRectPacket().putInt(24, length).array()))
+        }
+    }
+
+    @Test
+    fun rejectsUnsafeGeometryAndOutOfBoundsRectangles() {
+        assertNull(LiveProtocol.parseV2(singleRectPacket().putShort(6, 0).array()))
+        assertNull(LiveProtocol.parseV2(singleRectPacket().putShort(8, -1).array()))
+        assertNull(LiveProtocol.parseV2(singleRectPacket().putShort(8, 6000).array()))
+        assertNull(LiveProtocol.parseV2(singleRectPacket().putShort(16, 1).array()))
+        assertNull(LiveProtocol.parseV2(singleRectPacket().putShort(18, 1).array()))
+        assertNull(LiveProtocol.parseV2(singleRectPacket().putShort(20, 0).array()))
+    }
+
     @Test
     fun comparesMainAndTestingVersionsProperly() {
         assertTrue(AppUpdater.compareVersions("1.0.22-testing.2", "1.0.22-testing.1") > 0)

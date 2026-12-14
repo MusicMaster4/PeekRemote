@@ -3,7 +3,6 @@ package com.peekremote.mobile.net
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Paint
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -48,6 +47,11 @@ object LiveProtocol {
     const val FLAG_WEBP: Int = 0x04
     const val FLAG_HEARTBEAT: Int = 0x08
 
+    // The largest profile is 1920px wide, including portrait monitors. Bound
+    // both decoded memory and the longest side before calling Android graphics.
+    private const val MAX_SIDE = 8192
+    private const val MAX_PIXELS = 3840 * 2160
+
     fun parseV2(bytes: ByteArray): DecodedPacketV2? {
         if (bytes.size < HEADER_SIZE_V2) return null
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
@@ -80,10 +84,11 @@ object LiveProtocol {
             return DecodedPacketV2(header, emptyList())
         }
 
+        if (width !in 1..MAX_SIDE || height !in 1..MAX_SIDE || width * height > MAX_PIXELS) return null
         val patches = ArrayList<DirtyPatch>(rectCount)
         var pos = HEADER_SIZE_V2
         for (i in 0 until rectCount) {
-            if (pos + RECT_HEADER_SIZE_V2 > bytes.size) return null
+            if (bytes.size - pos < RECT_HEADER_SIZE_V2) return null
             buf.position(pos)
             val rx = buf.short.toInt() and 0xFFFF
             val ry = buf.short.toInt() and 0xFFFF
@@ -91,7 +96,8 @@ object LiveProtocol {
             val rh = buf.short.toInt() and 0xFFFF
             val len = buf.int
             pos += RECT_HEADER_SIZE_V2
-            if (len < 0 || pos + len > bytes.size) return null
+            if (len <= 0 || len > bytes.size - pos) return null
+            if (rw == 0 || rh == 0 || rx + rw > width || ry + rh > height) return null
             patches.add(DirtyPatch(rx, ry, rw, rh, pos, len))
             pos += len
         }
@@ -100,58 +106,54 @@ object LiveProtocol {
 }
 
 /**
- * Persistent off-screen mutable Bitmap compositor.
- * Decodes incoming dirty JPEG/WebP rectangles natively with Skia (libjpeg-turbo)
- * and blits them onto a double-buffered pair of RGB_565/ARGB_8888 backing bitmaps
- * so the UI thread always draws a tear-free hardware snapshot with minimal GC churn.
+ * A published bitmap may still be in Compose or Android's render queue even
+ * after the next frame arrives or the screen closes. Never recycle or modify
+ * one. Use decoded keyframes directly and make just one copy for a delta.
  */
 class ScreenBuffer {
-    private var front: Bitmap? = null
-    private var back: Bitmap? = null
-    private var backCanvas: Canvas? = null
-    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val decodeOptions = BitmapFactory.Options().apply {
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-        inMutable = false
+    private var previous: Bitmap? = null
+    private val decodeOptions by lazy {
+        BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+    }
+
+    private fun decode(bytes: ByteArray, patch: DirtyPatch): Bitmap? {
+        // Verify the encoded dimensions too, before allocating the pixel buffer.
+        decodeOptions.inJustDecodeBounds = true
+        BitmapFactory.decodeByteArray(bytes, patch.offset, patch.length, decodeOptions)
+        if (decodeOptions.outWidth != patch.width || decodeOptions.outHeight != patch.height) return null
+        decodeOptions.inJustDecodeBounds = false
+        return BitmapFactory.decodeByteArray(bytes, patch.offset, patch.length, decodeOptions)
     }
 
     @Synchronized
     fun applyPacket(bytes: ByteArray, packet: DecodedPacketV2): Bitmap? {
         val h = packet.header
-        if (h.isHeartbeat || packet.patches.isEmpty() || h.width <= 0 || h.height <= 0) {
-            return null
-        }
-        val sizeChanged = back == null || back!!.width != h.width || back!!.height != h.height
-        if (sizeChanged) {
-            if (!h.isFull) return null // Ask caller to request a full keyframe
-            back?.recycle()
-            front?.recycle()
-            back = Bitmap.createBitmap(h.width, h.height, Bitmap.Config.ARGB_8888)
-            front = Bitmap.createBitmap(h.width, h.height, Bitmap.Config.ARGB_8888)
-            backCanvas = Canvas(back!!)
+        if (h.isHeartbeat || packet.patches.isEmpty()) return null
+
+        val full = packet.patches.singleOrNull()
+        if (full != null && full.width == h.width && full.height == h.height) {
+            return decode(bytes, full).also { previous = it }
         }
 
-        val canvas = backCanvas ?: return null
+        val next = if (h.isFull) {
+            Bitmap.createBitmap(h.width, h.height, Bitmap.Config.ARGB_8888)
+        } else {
+            val last = previous ?: return null
+            if (last.width != h.width || last.height != h.height) return null
+            last.copy(Bitmap.Config.ARGB_8888, true) ?: return null
+        }
+        val canvas = Canvas(next)
         for (patch in packet.patches) {
-            val bmp = BitmapFactory.decodeByteArray(bytes, patch.offset, patch.length, decodeOptions)
-                ?: continue
-            canvas.drawBitmap(bmp, patch.x.toFloat(), patch.y.toFloat(), paint)
-            bmp.recycle()
+            val bmp = decode(bytes, patch) ?: return null
+            canvas.drawBitmap(bmp, patch.x.toFloat(), patch.y.toFloat(), null)
+            bmp.recycle() // Only this private, software-composited patch is ours to recycle.
         }
-
-        // Copy dirty back buffer into immutable-read front buffer for tear-free Compose draw
-        val f = front ?: return null
-        val frontCanvas = Canvas(f)
-        frontCanvas.drawBitmap(back!!, 0f, 0f, null)
-        return f
+        previous = next
+        return next
     }
 
     @Synchronized
     fun release() {
-        front?.recycle()
-        back?.recycle()
-        front = null
-        back = null
-        backCanvas = null
+        previous = null
     }
 }

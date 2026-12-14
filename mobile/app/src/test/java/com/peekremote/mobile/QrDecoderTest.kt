@@ -66,6 +66,16 @@ class QrDecoderTest {
     }
 
     @Test
+    fun rejectsInvalidPlaneSizesAndRecoversOnTheNextFrame() {
+        val decoder = QrDecoder()
+        assertNull(decoder.decode(ByteArray(100), 64, 2, 80))
+        assertNull(decoder.decode(ByteArray(100), 64, 2, Int.MAX_VALUE))
+        assertNull(decoder.decode(ByteArray(100), 64, 1, 32))
+        val valid = cameraFrame(width = 640, height = 480, rowStride = 672, qrSize = 320)
+        assertEquals(payload, decoder.decode(valid, 640, 480, 672))
+    }
+
+    @Test
     fun returnsNullWithoutQr() {
         assertNull(QrDecoder().decode(ByteArray(640 * 480) { 100 }, 640, 480, 640))
     }

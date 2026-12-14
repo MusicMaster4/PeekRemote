@@ -102,6 +102,12 @@ You can re-run this guide anytime from **Settings → Re-run setup**.
    - **Use ready-made shortcuts** (Copy, Paste, switch apps, etc.).
    - **Put the computer to sleep** with a short cancel window.
 
+On Android, open **Controls → Mouse → Touchpad**. Slide one finger on the
+lower pad to move the pointer. The magnified view above the pad shows where
+the click will land. Tap once for a left click, tap with two fingers or hold
+for a right click, and slide two fingers vertically to scroll. Pinch the
+remote screen to zoom. Select **Click** or **Drag** to return to precision aim.
+
 The QR refreshes on a timer for safety. If it expires, tap **New QR** or just
 reopen the app — it generates a fresh one.
 

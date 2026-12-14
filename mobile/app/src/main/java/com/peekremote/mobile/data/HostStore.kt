@@ -26,7 +26,7 @@ class HostStore(context: Context) {
     private val prefs = context.getSharedPreferences("peek_remote_store", Context.MODE_PRIVATE)
 
     fun listHosts(): List<SavedHost> {
-        val raw = prefs.getString(KEY_HOSTS, "[]") ?: "[]"
+        val raw = prefs.all[KEY_HOSTS] as? String ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
             buildList {
@@ -57,7 +57,7 @@ class HostStore(context: Context) {
     fun activeHost(): SavedHost? {
         val hosts = listHosts()
         if (hosts.isEmpty()) return null
-        val activeId = prefs.getString(KEY_ACTIVE_HOST_ID, null)
+        val activeId = prefs.all[KEY_ACTIVE_HOST_ID]
         return hosts.firstOrNull { it.id == activeId } ?: hosts.first()
     }
 
@@ -79,21 +79,12 @@ class HostStore(context: Context) {
     fun removeHost(id: String) {
         val remaining = listHosts().filterNot { it.id == id }
         writeHosts(remaining)
-        if (prefs.getString(KEY_ACTIVE_HOST_ID, null) == id) {
+        if (prefs.all[KEY_ACTIVE_HOST_ID] == id) {
             prefs.edit().putString(KEY_ACTIVE_HOST_ID, remaining.firstOrNull()?.id).apply()
         }
     }
 
-    fun loadPrefs(): LivePreferences {
-        val res = prefs.getString(KEY_RES, "auto") ?: "auto"
-        val fps = prefs.getInt(KEY_FPS, 24).let { if (it in listOf(10, 24, 30)) it else 24 }
-        return LivePreferences(
-            resolution = if (res in listOf("auto", "480", "720", "1080")) res else "auto",
-            fps = fps,
-            directTap = prefs.getBoolean(KEY_DIRECT_TAP, false),
-            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATES, true),
-        )
-    }
+    fun loadPrefs(): LivePreferences = decodePrefs(prefs.all)
 
     fun savePrefs(livePrefs: LivePreferences) {
         prefs.edit()
@@ -130,5 +121,18 @@ class HostStore(context: Context) {
         private const val KEY_FPS = "live_fps"
         private const val KEY_DIRECT_TAP = "direct_tap"
         private const val KEY_AUTO_UPDATES = "auto_updates"
+
+        // Typed SharedPreferences getters throw on a type mismatch, even when
+        // given a default. Recover each setting independently on startup.
+        internal fun decodePrefs(values: Map<String, *>): LivePreferences {
+            val res = values[KEY_RES] as? String
+            val fps = values[KEY_FPS] as? Int
+            return LivePreferences(
+                resolution = res?.takeIf { it in listOf("auto", "480", "720", "1080") } ?: "auto",
+                fps = fps?.takeIf { it in listOf(10, 24, 30) } ?: 24,
+                directTap = values[KEY_DIRECT_TAP] as? Boolean ?: false,
+                autoCheckUpdates = values[KEY_AUTO_UPDATES] as? Boolean ?: true,
+            )
+        }
     }
 }

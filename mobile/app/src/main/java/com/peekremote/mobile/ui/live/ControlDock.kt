@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -137,6 +138,11 @@ fun ControlDock(
     onClearDragStart: () -> Unit,
     onPrimaryMouseAction: () -> Unit,
     onScroll: (Int) -> Unit,
+    onPadMove: (Offset, Boolean) -> Unit,
+    onPadClick: (String) -> Unit,
+    padEnabled: Boolean,
+    tab: String,
+    onTabChange: (String) -> Unit,
     onHotkey: (List<String>, String) -> Unit,
     onKey: (String, String) -> Unit,
     onSendText: (String) -> Unit,
@@ -152,7 +158,7 @@ fun ControlDock(
         SPECIALS_BASE + if (isMac) listOf(KeyItem("⌘", "cmd")) else listOf(KeyItem("PrtSc", "print_screen"), KeyItem("Win", "win"))
     }
 
-    var tab by remember { mutableStateOf("mouse") }
+    val compact = windowHeightDp() < 480
     var kbMode by remember { mutableStateOf("command") }
     var scrollAmount by remember { mutableIntStateOf(3) }
     val activeMods = remember { mutableStateListOf<String>() }
@@ -170,8 +176,8 @@ fun ControlDock(
             .imePadding()
             .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
-        // Grab handle to collapse dock
-        Row(
+        // Move the collapse affordance into the tab row on short screens.
+        if (!compact) Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(onClick = onHide)
@@ -202,14 +208,15 @@ fun ControlDock(
                 .padding(bottom = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            DockTab(tab == "mouse", "MOUSE", Icons.Rounded.Mouse, { tab = "mouse" }, Modifier.weight(1f))
+            if (compact) MiniActionButton(Icons.Rounded.KeyboardArrowDown, "Hide controls", onHide)
+            DockTab(tab == "mouse", "MOUSE", Icons.Rounded.Mouse, { onTabChange("mouse") }, Modifier.weight(1f))
             DockTab(tab == "keyboard", "KEYS", Icons.Rounded.Keyboard, {
                 onClearDragStart()
-                tab = "keyboard"
+                onTabChange("keyboard")
             }, Modifier.weight(1f))
             DockTab(tab == "special", "SPECIAL", Icons.Rounded.KeyboardCommandKey, {
                 onClearDragStart()
-                tab = "special"
+                onTabChange("special")
             }, Modifier.weight(1f))
         }
 
@@ -225,14 +232,14 @@ fun ControlDock(
             when (currentTab) {
                 "mouse" -> {
                     Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                        // Click | Drag + Direct Tap chip
+                        // Touchpad sends relative motion independently of the Direct preference.
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             SegmentedRow(
-                                options = listOf("click" to "Click", "drag" to "Drag"),
+                                options = listOf("click" to "Click", "drag" to "Drag", "touchpad" to "Touchpad"),
                                 selected = mouseAction,
                                 onSelect = {
                                     onMouseActionChange(it)
@@ -240,7 +247,7 @@ fun ControlDock(
                                 },
                                 modifier = Modifier.weight(1f),
                             )
-                            ToggleChip(
+                            if (mouseAction != "touchpad") ToggleChip(
                                 active = directTap,
                                 label = "Direct",
                                 onClick = {
@@ -248,6 +255,11 @@ fun ControlDock(
                                     onDirectTapChange(!directTap)
                                 },
                             )
+                        }
+
+                        if (mouseAction == "touchpad") {
+                            Touchpad(padEnabled, onPadMove, onPadClick, onScroll)
+                            return@Column
                         }
 
                         // Button row + Double chip
@@ -715,10 +727,11 @@ private fun SegmentedRow(
             ) {
                 Text(
                     text = label.uppercase(),
+                    maxLines = 1,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
                     fontSize = 10.sp,
-                    letterSpacing = 1.1.sp,
+                    letterSpacing = 0.4.sp,
                     color = if (on) PeekColors.OnInk else PeekColors.Muted,
                 )
             }

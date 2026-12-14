@@ -1,5 +1,6 @@
 package com.peekremote.mobile.ui.onboarding
 
+import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -192,11 +193,16 @@ fun OnboardingScreen(
         }
     }
 
+    var openingLink by remember { mutableStateOf(!initialQrUrl.isNullOrBlank()) }
     LaunchedEffect(initialQrUrl) {
         if (!initialQrUrl.isNullOrBlank()) {
             handleQrPayload(initialQrUrl)
         }
+        openingLink = false
     }
+    // A link already contains the pairing payload. Avoid opening the camera
+    // or asking for its permission while that connection is being made.
+    if (openingLink) return
 
     Column(
         modifier = Modifier
@@ -279,7 +285,11 @@ fun OnboardingScreen(
                 1 -> TailscaleStep(
                     installed = tailscale.installed,
                     vpnActive = tailscale.vpnActive,
-                    onOpenTailscale = { TailscaleHelper.openTailscaleOrStore(context) },
+                    onOpenTailscale = {
+                        if (!TailscaleHelper.openTailscaleOrStore(context)) {
+                            Toast.makeText(context, "Open Tailscale manually or install it from Google Play.", Toast.LENGTH_LONG).show()
+                        }
+                    },
                     onRecheck = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         tailscale = TailscaleHelper.check(context)
@@ -298,7 +308,7 @@ fun OnboardingScreen(
                     busy = busy,
                     statusMessage = statusMessage,
                     errorMessage = errorMessage,
-                    onQrDetected = ::handleQrPayload,
+                    onQrDetected = { if (step == 2 && linkMode == "qr") handleQrPayload(it) },
                     onSubmitManual = ::handleManualPair,
                 )
             }
@@ -640,8 +650,7 @@ private fun LinkComputerStep(
                     .fillMaxWidth()
                     .aspectRatio(1.05f),
             ) {
-                QrScannerView(
-                    enabled = !busy,
+                if (!busy) QrScannerView(
                     onQrDetected = onQrDetected,
                     modifier = Modifier.fillMaxSize(),
                 )

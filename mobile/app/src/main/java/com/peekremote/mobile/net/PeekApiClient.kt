@@ -5,6 +5,7 @@ import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -73,7 +74,12 @@ object PeekApiClient {
         return full.take(56)
     }
 
-    fun userAgent(): String = "PeekRemoteAndroid/${com.peekremote.mobile.BuildConfig.APP_VERSION_NAME} (Android ${Build.VERSION.RELEASE}; ${Build.MODEL})"
+    // Android build properties can contain Unicode. OkHttp only accepts visible ASCII here.
+    internal fun headerText(value: String): String = value.map { if (it in ' '..'~') it else '?' }.joinToString("")
+
+    fun userAgent(): String = headerText(
+        "PeekRemoteAndroid/${com.peekremote.mobile.BuildConfig.APP_VERSION_NAME} (Android ${Build.VERSION.RELEASE}; ${Build.MODEL})"
+    )
 
     /**
      * Parses a QR code emitted by Peek Remote Desktop:
@@ -83,42 +89,27 @@ object PeekApiClient {
      */
     fun parseQrContent(raw: String): ParsedQr? {
         val trimmed = raw.trim()
-        if (trimmed.isBlank()) return null
-        val normalized = if (!trimmed.contains("://")) "https://$trimmed" else trimmed
-        val uri = try {
-            Uri.parse(normalized)
-        } catch (_: Exception) {
-            return null
+        if (trimmed.isBlank() || trimmed.any { it.isISOControl() }) return null
+        val normalized = when {
+            trimmed.startsWith("peekremote://", ignoreCase = true) -> "https://" + trimmed.substringAfter("://")
+            "://" !in trimmed -> "https://$trimmed"
+            else -> trimmed
         }
-        val scheme = uri.scheme?.lowercase() ?: return null
-        if (scheme != "https" && scheme != "http" && scheme != "peekremote") return null
-        val host = uri.host ?: return null
-        val realScheme = if (scheme == "peekremote") "https" else scheme
-        val portSuffix = if (uri.port != -1) ":${uri.port}" else ""
-        val path = uri.encodedPath ?: ""
-        val qrLoginIdx = path.indexOf("/api/qr-login")
-        val basePath = if (qrLoginIdx >= 0) {
-            path.substring(0, qrLoginIdx).trimEnd('/')
-        } else {
-            path.trimEnd('/')
-        }
-        val token = uri.getQueryParameter("t")?.takeIf { it.isNotBlank() }
+        // Parse with the same rules as the actual connection, including IPv6 and port validation.
+        val url = normalized.toHttpUrlOrNull() ?: return null
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+        val path = url.encodedPath.trimEnd('/').removeSuffix("/api/qr-login")
         return ParsedQr(
-            baseUrl = "$realScheme://$host$portSuffix$basePath",
-            qrToken = token,
+            baseUrl = url.newBuilder().encodedPath(path.ifEmpty { "/" }).query(null).fragment(null)
+                .build().toString().trimEnd('/'),
+            qrToken = url.queryParameter("t")?.takeIf { it.isNotBlank() },
         )
     }
 
     fun normalizeManualBaseUrl(input: String): String {
-        val trimmed = input.trim().trimEnd('/')
-        if (trimmed.isBlank()) return ""
-        val withScheme = if (!trimmed.contains("://")) "https://$trimmed" else trimmed
-        val uri = Uri.parse(withScheme)
-        val path = uri.encodedPath?.trimEnd('/') ?: ""
+        val base = parseQrContent(input)?.baseUrl ?: return ""
         // Default Peek Remote Tailscale Serve mount path if user typed bare hostname
-        val finalPath = if (path.isBlank()) "/peekremote" else path
-        val portSuffix = if (uri.port != -1) ":${uri.port}" else ""
-        return "${uri.scheme ?: "https"}://${uri.host ?: ""}$portSuffix$finalPath"
+        return if ('/' !in base.substringAfter("://")) "$base/peekremote" else base
     }
 
     suspend fun pairWithQr(baseUrl: String, qrToken: String): PairResult = withContext(Dispatchers.IO) {
@@ -202,9 +193,13 @@ object PeekApiClient {
                 )
             }
         }
+        val token = if (json.isNull("device_token")) fallbackToken else json.optString("device_token", fallbackToken)
+        if (!json.optBoolean("ok") || token.isBlank() || token.any { it !in '!'..'~' }) {
+            throw IOException("Invalid pairing response. Check the computer address and try again.")
+        }
         return PairResult(
             baseUrl = baseUrl.trimEnd('/'),
-            deviceToken = json.optString("device_token", fallbackToken).ifBlank { fallbackToken },
+            deviceToken = token,
             deviceId = json.optString("device_id", ""),
             hostName = json.optString("host_name", "Computer").ifBlank { "Computer" },
             hostOs = json.optString("os", "windows"),

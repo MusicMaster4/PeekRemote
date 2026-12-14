@@ -8,12 +8,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import com.peekremote.mobile.data.HostStore
-import com.peekremote.mobile.data.SavedHost
 import com.peekremote.mobile.net.MonitorInfo
 import com.peekremote.mobile.ui.live.LiveScreen
 import com.peekremote.mobile.ui.onboarding.OnboardingScreen
@@ -23,6 +23,7 @@ import com.peekremote.mobile.updater.UpdateInfo
 import com.peekremote.mobile.updater.UpdateState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,6 +43,7 @@ class MainActivity : ComponentActivity() {
                 var activeHost by remember { mutableStateOf(store.activeHost()) }
                 var prefs by remember { mutableStateOf(store.loadPrefs()) }
                 var initialMonitors by remember { mutableStateOf<List<MonitorInfo>>(emptyList()) }
+                var pendingLink by remember { mutableStateOf(deepLinkUrl) }
                 var addingHost by remember { mutableStateOf(deepLinkUrl != null) }
                 var updateState by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
 
@@ -62,6 +64,15 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                fun installUpdate(apk: File) {
+                    try {
+                        check(apk.isFile) { "Update file missing. Download it again." }
+                        AppUpdater.installApk(this@MainActivity, apk)
+                    } catch (e: RuntimeException) {
+                        updateState = UpdateState.Error(e.message ?: "Could not open the Android installer.")
+                    }
+                }
+
                 fun downloadUpdate(info: UpdateInfo) {
                     if (updateState is UpdateState.Downloading) return
                     updateState = UpdateState.Downloading(info, 0)
@@ -71,7 +82,7 @@ class MainActivity : ComponentActivity() {
                                 updateState = UpdateState.Downloading(info, pct)
                             }
                             updateState = UpdateState.Ready(info, apk)
-                            AppUpdater.installApk(this@MainActivity, apk)
+                            installUpdate(apk)
                         } catch (e: Exception) {
                             updateState = UpdateState.Error(e.message ?: "Download failed")
                         }
@@ -90,9 +101,13 @@ class MainActivity : ComponentActivity() {
                 if (currentHost == null || addingHost) {
                     OnboardingScreen(
                         canCancel = currentHost != null,
-                        initialQrUrl = deepLinkUrl,
-                        onCancel = { addingHost = false },
+                        initialQrUrl = pendingLink,
+                        onCancel = {
+                            pendingLink = null
+                            addingHost = false
+                        },
                         onPaired = { saved, pairRes ->
+                            pendingLink = null
                             store.saveHost(saved, makeActive = true)
                             hosts = store.listHosts()
                             activeHost = store.activeHost()
@@ -100,7 +115,7 @@ class MainActivity : ComponentActivity() {
                             addingHost = false
                         },
                     )
-                } else {
+                } else key(currentHost.id) {
                     LiveScreen(
                         host = currentHost,
                         allHosts = hosts,
@@ -117,12 +132,14 @@ class MainActivity : ComponentActivity() {
                             initialMonitors = emptyList()
                         },
                         onRemoveHost = { target ->
+                            if (target.id == currentHost.id) initialMonitors = emptyList()
                             store.removeHost(target.id)
                             hosts = store.listHosts()
                             activeHost = store.activeHost()
                         },
                         onAddComputer = { addingHost = true },
                         onAuthExpired = {
+                            initialMonitors = emptyList()
                             store.removeHost(currentHost.id)
                             hosts = store.listHosts()
                             activeHost = store.activeHost()
@@ -135,7 +152,7 @@ class MainActivity : ComponentActivity() {
                         onInstallUpdate = {
                             val st = updateState
                             if (st is UpdateState.Ready) {
-                                AppUpdater.installApk(this@MainActivity, st.apkFile)
+                                installUpdate(st.apkFile)
                             }
                         },
                     )
