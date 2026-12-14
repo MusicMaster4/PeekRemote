@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -152,6 +154,49 @@ def delete_device(device_id: str) -> bool:
         return True
 
 
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def issue_device_token(
+    device_id: str,
+    user_agent: str,
+    client_ip: str,
+    custom_name: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Issue a persistent revocable bearer token bound to a paired device.
+
+    Only the SHA-256 hash is stored on disk. Removing the device from Connected
+    Devices deletes the record and immediately revokes its token.
+    """
+    token = f"pkd_{secrets.token_urlsafe(32)}"
+    token_hash = _hash_token(token)
+    clean_name = re.sub(r"\s+", " ", custom_name or "").strip()[:60]
+    with _LOCK:
+        touch_device(device_id, user_agent, client_ip)
+        devices = _load()
+        device = devices[device_id]
+        device["token_hash"] = token_hash
+        if clean_name and not device.get("custom_name"):
+            device["name"] = clean_name
+            device["custom_name"] = clean_name
+        _save()
+        return token, dict(device)
+
+
+def find_device_by_token(token: str | None) -> dict[str, Any] | None:
+    """Resolve a paired device from its persistent bearer token (constant-time)."""
+    if not token or not token.startswith("pkd_") or len(token) < 20:
+        return None
+    wanted = _hash_token(token)
+    with _LOCK:
+        for device in _load().values():
+            stored = device.get("token_hash")
+            if isinstance(stored, str) and secrets.compare_digest(stored, wanted):
+                return dict(device)
+    return None
+
+
 def touch_device(device_id: str, user_agent: str, client_ip: str) -> dict[str, Any]:
     now = time.time()
     info = default_device_info(user_agent)
@@ -169,6 +214,7 @@ def touch_device(device_id: str, user_agent: str, client_ip: str) -> dict[str, A
             "first_seen": existing.get("first_seen") or now,
             "last_seen": now,
             "last_ip": client_ip,
+            **({"token_hash": existing["token_hash"]} if existing.get("token_hash") else {}),
         }
         devices[device_id] = device
         _save()
@@ -197,11 +243,15 @@ def get_device(device_id: str | None) -> dict[str, Any] | None:
     return dict(device) if device else None
 
 
+def _public_device(device: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in device.items() if k != "token_hash"}
+
+
 def list_devices(active_counts: dict[str, int] | None = None) -> list[dict[str, Any]]:
     counts = active_counts or {}
     devices = []
     for device in _load().values():
-        item = dict(device)
+        item = _public_device(device)
         item["active_sessions"] = int(counts.get(item.get("id"), 0))
         devices.append(item)
     return sorted(devices, key=lambda d: float(d.get("last_seen") or 0), reverse=True)

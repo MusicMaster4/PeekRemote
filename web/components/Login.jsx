@@ -45,8 +45,8 @@ export default function Login({ onSuccess }) {
 
   return (
     <main className="grid min-h-[100svh] place-items-center px-6 pt-safe pb-safe">
-      <section className="w-full max-w-[420px]">
-        <div className="rounded-[3px] border border-line bg-bg-soft p-9 text-center shadow-[0_30px_80px_rgba(0,0,0,0.55)]">
+      <section className="peek-card-in w-full max-w-[420px]">
+        <div className={`rounded-[3px] border border-line bg-bg-soft p-9 text-center shadow-[0_30px_80px_rgba(0,0,0,0.55)] ${error ? "peek-shake" : ""}`}>
           <h1 className="font-display text-[clamp(2.2rem,8vw,3rem)] uppercase leading-[0.95] tracking-tight text-ink">
             Peek Remote
           </h1>
@@ -72,16 +72,16 @@ export default function Login({ onSuccess }) {
               {cells.map((c, i) => (
                 <div
                   key={i}
-                  className={`grid aspect-[3/4] place-items-center rounded-[2px] border transition-colors ${
+                  className={`grid aspect-[3/4] place-items-center rounded-[2px] border transition-all duration-150 ${
                     c.active
-                      ? "border-ink bg-white/[0.04]"
+                      ? "scale-[1.03] border-ink bg-white/[0.04]"
                       : c.filled
-                        ? "border-line-strong"
+                        ? "border-line-strong bg-white/[0.02]"
                         : "border-line"
                   }`}
                 >
                   {c.filled ? (
-                    <span className="h-1.5 w-1.5 rounded-full bg-ink" />
+                    <span className="peek-pin-pop h-1.5 w-1.5 rounded-full bg-ink" />
                   ) : c.active ? (
                     <span className="h-5 w-px bg-muted" />
                   ) : null}

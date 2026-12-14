@@ -21,7 +21,7 @@ const config = require("./config");
 const tailscale = require("./tailscale");
 const elevation = require("./elevation");
 const { Backend } = require("./backend");
-const { setupUpdater } = require("./updater");
+const { setupUpdater, detectChannel } = require("./updater");
 
 const backend = new Backend();
 const desktopApiToken = crypto.randomBytes(32).toString("hex");
@@ -539,6 +539,7 @@ async function setPrivacyOverlay(enabled) {
 function registerIpc() {
   ipcMain.handle("app:info", () => ({
     version: app.getVersion(),
+    channel: detectChannel(app.getVersion()),
     platform: process.platform,
     isPackaged: app.isPackaged,
     config: config.publicState(),

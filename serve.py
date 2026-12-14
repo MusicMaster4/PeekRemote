@@ -18,6 +18,8 @@ def main() -> None:
         app,
         host=settings.server_host,
         port=settings.server_port,
+        ws_per_message_deflate=False,  # Already-compressed JPEG frames.
+        ws_max_size=512 * 1024,  # Allow large pasted text input over WS.
         access_log=False,
         log_level="warning",
     )

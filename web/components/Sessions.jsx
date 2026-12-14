@@ -56,7 +56,7 @@ export default function Sessions({ onClose, onLogout }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 grid place-items-center bg-black/80"
+      className="peek-backdrop fixed inset-0 z-50 grid place-items-center bg-black/80"
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
       <div className="mb-[calc(0.75rem+env(safe-area-inset-bottom))] flex max-h-[85svh] w-[calc(100%-24px)] max-w-[480px] animate-rise flex-col self-end overflow-hidden rounded-[3px] border border-line-strong bg-panel-solid shadow-[0_30px_80px_rgba(0,0,0,0.6)] sm:mb-0 sm:self-auto">
@@ -99,10 +99,11 @@ export default function Sessions({ onClose, onLogout }) {
               No sessions.
             </p>
           ) : (
-            sessions.map((s) => (
+            sessions.map((s, idx) => (
               <div
                 key={s.id}
-                className="flex items-center justify-between gap-3 rounded-[2px] border border-line px-3.5 py-3"
+                style={{ animationDelay: `${Math.min(idx * 35, 240)}ms` }}
+                className="peek-row-in flex items-center justify-between gap-3 rounded-[2px] border border-line px-3.5 py-3"
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">

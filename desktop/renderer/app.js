@@ -1,6 +1,8 @@
 "use strict";
 
 const REPO_URL = "https://github.com/MusicMaster4/PeekRemote";
+const RELEASES_LATEST_URL = `${REPO_URL}/releases/latest`;
+const RELEASES_ALL_URL = `${REPO_URL}/releases`;
 const TAILSCALE_URL = "https://tailscale.com/download";
 const TAILSCALE_IOS_URL = "https://apps.apple.com/app/tailscale/id1470499037";
 const TAILSCALE_ANDROID_URL =
@@ -16,6 +18,7 @@ const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 const state = {
   platform: "win32",
   version: "",
+  channel: "main",
   backendRunning: false,
   onboardStep: 0,
   pin: "",
@@ -38,11 +41,13 @@ async function boot() {
   const info = await window.peek.appInfo();
   state.platform = info.platform;
   state.version = info.version;
+  state.channel = info.channel || (/-testing\./i.test(info.version || "") ? "testing" : "main");
   state.backendRunning = info.backend.running;
   state.elevation = info.elevation || state.elevation;
 
-  $("#footer-version").textContent = `v${info.version}`;
-  $("#update-state").textContent = `Current version: v${info.version}`;
+  const channelSuffix = state.channel === "testing" ? " · testing" : "";
+  $("#footer-version").textContent = `v${info.version}${channelSuffix}`;
+  $("#update-state").textContent = `Current version: v${info.version}${channelSuffix}`;
 
   // Settings reflect saved config
   $("#set-autostart").checked = info.config.autoStart;
@@ -90,7 +95,13 @@ function wireGlobalEvents() {
 
 function setStatus(dotClass, text) {
   const dot = $("#status-dot");
+  const becameOk = dotClass === "dot-ok" && !dot.classList.contains("dot-ok");
   dot.className = `dot ${dotClass}`;
+  if (becameOk) {
+    dot.classList.remove("dot-pulse");
+    void dot.offsetWidth;
+    dot.classList.add("dot-pulse");
+  }
   $("#status-text").textContent = text;
 }
 
@@ -221,7 +232,7 @@ function validatePin(pin) {
 }
 
 // ---- PIN field (custom masked cells) -------------------------------------
-function renderPinCells() {
+function renderPinCells(popIndex = -1) {
   const val = $("#pin-input").value;
   $$("#pin-cells .pin-cell").forEach((cell, i) => {
     const filled = i < val.length;
@@ -230,7 +241,20 @@ function renderPinCells() {
     cell.classList.toggle("is-filled", filled);
     cell.classList.toggle("is-reveal", reveal);
     cell.classList.toggle("is-next", i === val.length);
+    if (i === popIndex) {
+      cell.classList.remove("is-pop");
+      void cell.offsetWidth;
+      cell.classList.add("is-pop");
+    }
   });
+}
+
+function shakePinBox() {
+  const box = $(".pin-field");
+  if (!box) return;
+  box.classList.remove("pin-shake");
+  void box.offsetWidth;
+  box.classList.add("pin-shake");
 }
 
 function resetPinField() {
@@ -293,7 +317,10 @@ function wireOnboarding() {
     if (state.onboardStep === PIN_STEP) {
       const err = validatePin($("#pin-input").value.trim());
       $("#pin-error").textContent = err;
-      if (err) return;
+      if (err) {
+        shakePinBox();
+        return;
+      }
     }
     if (state.onboardStep === LAST_STEP) {
       await finishOnboarding();
@@ -324,8 +351,9 @@ function wireOnboarding() {
     } else {
       state.pinRevealIndex = -1;
     }
+    const popped = clean.length > state.pinPrevLen ? clean.length - 1 : -1;
     state.pinPrevLen = clean.length;
-    renderPinCells();
+    renderPinCells(popped);
   });
   $("#pin-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("#onb-next").click();
@@ -348,11 +376,17 @@ function wireOnboarding() {
   $("#ts-download").addEventListener("click", () => window.peek.openExternal(TAILSCALE_URL));
   $("#ts-recheck").addEventListener("click", checkTailscale);
 
-  // Phone-setup step: store links
+  // Phone-setup step: store & APK links
   $("#ts-ios").addEventListener("click", () => window.peek.openExternal(TAILSCALE_IOS_URL));
   $("#ts-android").addEventListener("click", () =>
     window.peek.openExternal(TAILSCALE_ANDROID_URL)
   );
+  $("#apk-download-onb")?.addEventListener("click", openApkDownload);
+}
+
+function openApkDownload() {
+  const url = state.channel === "testing" ? RELEASES_ALL_URL : RELEASES_LATEST_URL;
+  window.peek.openExternal(url);
 }
 
 // ============================ PANEL ============================
@@ -392,7 +426,7 @@ function renderDevices(devices) {
     list.innerHTML = `<div class="status-card mono small muted">No paired devices yet. Pair a phone with the QR code first.</div>`;
     return;
   }
-  list.innerHTML = devices.map(deviceRowHtml).join("");
+  list.innerHTML = devices.map((device, index) => deviceRowHtml(device, index)).join("");
   $$(".device-save").forEach((button) => {
     button.addEventListener("click", () => saveDeviceName(button.dataset.deviceId));
   });
@@ -408,7 +442,7 @@ function renderDevices(devices) {
   });
 }
 
-function deviceRowHtml(device) {
+function deviceRowHtml(device, index = 0) {
   const active = Number(device.active_sessions || 0);
   const name = device.name || device.default_name || "Device";
   const meta = [
@@ -418,8 +452,9 @@ function deviceRowHtml(device) {
   ]
     .filter(Boolean)
     .join(" · ");
+  const delay = Math.min(index * 45, 280);
   return `
-    <div class="device-row" data-device-row="${escapeHtml(device.id)}">
+    <div class="device-row" data-device-row="${escapeHtml(device.id)}" style="--row-delay:${delay}ms">
       <div class="device-main">
         <div class="device-title-row">
           <input class="device-name-input" data-device-id="${escapeHtml(
@@ -491,7 +526,11 @@ async function removeDevice(deviceId, deviceName) {
     window.alert(res.message || "Could not remove device.");
     return;
   }
-  if (row) row.remove();
+  if (row) {
+    row.classList.add("is-removing");
+    await new Promise((r) => setTimeout(r, 220));
+    row.remove();
+  }
   if (!$$(".device-row").length) {
     $("#devices-list").innerHTML = `<div class="status-card mono small muted">No paired devices yet. Pair a phone with the QR code first.</div>`;
   }
@@ -533,6 +572,9 @@ async function loadConnect() {
 
   warn.hidden = true;
   wrap.innerHTML = info.qr_svg || "";
+  wrap.classList.remove("qr-develop");
+  void wrap.offsetWidth;
+  wrap.classList.add("qr-develop");
   $("#tailnet-url").textContent = info.app_url || "—";
   fitUrlBox();
   state.qrExpiresAt = info.expires_at * 1000;
@@ -581,6 +623,7 @@ function wirePanel() {
   window.addEventListener("resize", fitUrlBox);
 
   $("#qr-refresh").addEventListener("click", loadConnect);
+  $("#apk-download-panel")?.addEventListener("click", openApkDownload);
   $("#copy-url").addEventListener("click", async () => {
     const url = $("#tailnet-url").textContent;
     if (url && url !== "—") {
@@ -659,7 +702,8 @@ function errorMessage(err) {
 }
 
 function syncUpdateCard() {
-  setUpdateText(`Current version: v${state.version}`);
+  const channelSuffix = state.channel === "testing" ? " · testing" : "";
+  setUpdateText(`Current version: v${state.version}${channelSuffix}`);
 }
 
 function setUpdateAction({ hidden = false, text = "Download", disabled = false } = {}) {

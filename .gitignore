@@ -28,6 +28,14 @@ build/
 dist/
 *.egg-info/
 
+# Android / Gradle
+mobile/.gradle/
+mobile/local.properties
+mobile/app/build/
+mobile/build/
+*.jks
+*.keystore
+
 # Electron build output
 dist-electron/
 

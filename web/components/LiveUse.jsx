@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   captureScreenshot,
+  liveUrl,
   getClipboard,
   readClipboardNow,
   getPrivacyState,
@@ -12,6 +13,7 @@ import {
   sendInputAndCapture,
   setPrivacyMode,
 } from "@/lib/api";
+import { openLive } from "@/lib/live";
 import {
   IconChevronLeft,
   IconRefresh,
@@ -36,7 +38,7 @@ const MAX = 6;
 // Kept tiny so the screenshot (and the remote taskbar at its bottom edge) stays
 // as large and visible as possible.
 const SURFACE_GAP = 10;
-// Sequential adaptive captures avoid the stale-frame backlog produced by a
+// Fallback sequential adaptive captures avoid the stale-frame backlog produced by a
 // fixed 24 FPS MJPEG stream on jittery 4G/5G links. Only one image is ever in
 // flight; measured transfer time selects the next payload size.
 const LIVE_PROFILES = [
@@ -51,7 +53,7 @@ const RESOLUTION_PROFILES = {
   1080: { label: "1080p", quality: 58, maxWidth: 1920 },
 };
 
-const DEFAULT_LIVE_SETTINGS = { resolution: "auto", fps: 10 };
+const DEFAULT_LIVE_SETTINGS = { resolution: "auto", fps: 24 };
 
 function liveCaptureProfile(settings, adaptiveLevel = 1) {
   if (settings?.resolution === "auto") {
@@ -318,6 +320,8 @@ export default function LiveUse({
   const keymap = useMemo(() => makeKeymap(os), [os]);
   const containerRef = useRef(null);
   const imgRef = useRef(null);
+  const canvasRef = useRef(null);
+  const streamRef = useRef(null);
   const hLineRef = useRef(null);
   const vLineRef = useRef(null);
   const dotRef = useRef(null);
@@ -339,7 +343,9 @@ export default function LiveUse({
   const shotRef = useRef(shot);
   const [pct, setPct] = useState(100);
   const [busy, setBusy] = useState(false);
-  const [auto, setAuto] = useState(false);
+  const [auto, setAuto] = useState(true);
+  const [liveStats, setLiveStats] = useState(null);
+  const [ripple, setRipple] = useState(null);
   const [privacyOn, setPrivacyOn] = useState(false);
   const [privacyBusy, setPrivacyBusy] = useState(false);
   const [monitors, setMonitors] = useState([]);
@@ -378,7 +384,7 @@ export default function LiveUse({
   // returning from background) can break a stuck request instead of waiting out
   // a dead socket.
   const captureAbortRef = useRef(null);
-  const autoRef = useRef(false);
+  const autoRef = useRef(true);
   const mountedRef = useRef(true);
   const refreshTimer = useRef(null);
   const inputPendingRef = useRef(0);
@@ -397,6 +403,10 @@ export default function LiveUse({
 
   useEffect(() => {
     shotRef.current = shot;
+    if (shot?.live) {
+      clampPan();
+      apply();
+    }
   }, [shot]);
 
   useEffect(() => {
@@ -409,7 +419,7 @@ export default function LiveUse({
       const resolution = ["auto", "480", "720", "1080"].includes(saved?.resolution)
         ? saved.resolution
         : DEFAULT_LIVE_SETTINGS.resolution;
-      const fps = [10, 24].includes(Number(saved?.fps)) ? Number(saved.fps) : 10;
+      const fps = [10, 24, 30].includes(Number(saved?.fps)) ? Number(saved.fps) : 24;
       const next = { resolution, fps };
       liveSettingsRef.current = next;
       setLiveSettings(next);
@@ -431,7 +441,15 @@ export default function LiveUse({
     adaptiveStatsRef.current = { fast: 0, slow: 0 };
     captureAbortRef.current?.abort();
     if (autoRef.current) {
-      queueAutoRefresh(0);
+      if (streamRef.current?.isOpen?.()) {
+        streamRef.current.setConfig({
+          monitor: monitorIdRef.current,
+          resolution: next.resolution,
+          fps: next.fps,
+        });
+      } else {
+        startLive();
+      }
     } else if (patch.resolution && patch.resolution !== prev.resolution) {
       // Recapture the still image at the newly selected live resolution.
       setTimeout(() => doRefresh(true), 0);
@@ -463,10 +481,10 @@ export default function LiveUse({
     const topbar = topbarRef.current;
     if (!dock || !topbar) return;
     const measure = () => {
-      const nextDockH = Math.ceil(dock.offsetHeight);
+      const nextDockH = dockHiddenRef.current ? 0 : Math.ceil(dock.offsetHeight);
       const nextTop = Math.ceil(topbar.offsetHeight);
       const viewportH = window.innerHeight || 0;
-      const desiredBottom = nextDockH + SURFACE_GAP + kbInsetRef.current;
+      const desiredBottom = nextDockH + (nextDockH ? SURFACE_GAP : 0) + kbInsetRef.current;
       const maxBottom = Math.max(nextDockH, viewportH - nextTop - 80);
       const nextBottom = viewportH ? Math.min(desiredBottom, maxBottom) : desiredBottom;
       setDockH(nextDockH);
@@ -487,7 +505,7 @@ export default function LiveUse({
       window.removeEventListener("resize", measure);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kbInset]);
+  }, [kbInset, dockHidden]);
 
   // Track the on-screen keyboard via VisualViewport: when it opens, the dock
   // (which holds the text input) rides above it and the image shrinks just
@@ -526,8 +544,9 @@ export default function LiveUse({
   }, [dockHidden]);
 
   // ---- Aim + transform ---------------------------------------------------
+  const screenElement = () => shotRef.current?.live ? canvasRef.current : imgRef.current;
   const placeCrosshair = () => {
-    const img = imgRef.current;
+    const img = screenElement();
     const cont = containerRef.current;
     if (!img || !cont) return;
     const ir = img.getBoundingClientRect();
@@ -560,7 +579,7 @@ export default function LiveUse({
   };
 
   const apply = (animate = false) => {
-    const el = imgRef.current;
+    const el = screenElement();
     if (!el) return;
     const { scale, tx, ty } = view.current;
     el.style.transition = animate ? "transform 200ms cubic-bezier(0.2,0.8,0.2,1)" : "none";
@@ -569,7 +588,7 @@ export default function LiveUse({
   };
 
   const clampPan = () => {
-    const img = imgRef.current;
+    const img = screenElement();
     const cont = containerRef.current;
     if (!img || !cont) return;
     const s = view.current.scale;
@@ -606,9 +625,9 @@ export default function LiveUse({
   // a sane band so a huge screenshot doesn't fly to MAX and a small one still
   // zooms in usefully. Mirrors the original ZoomViewer behavior.
   const doubleTapTarget = () => {
-    const el = imgRef.current;
-    if (el && el.naturalWidth && el.offsetWidth) {
-      return Math.min(3.5, Math.max(2, el.naturalWidth / el.offsetWidth));
+    const el = screenElement();
+    if (el && el.offsetWidth) {
+      return Math.min(3.5, Math.max(2, (el.naturalWidth || el.width) / el.offsetWidth));
     }
     return 2.6;
   };
@@ -618,7 +637,7 @@ export default function LiveUse({
   // aim is stored as a fraction of the image, we convert the screen delta to a
   // fraction by dividing by the current <img> width/height (which reflects zoom).
   const nudgeAim = (dxScreen, dyScreen) => {
-    const img = imgRef.current;
+    const img = screenElement();
     if (!img) return;
     const r = img.getBoundingClientRect();
     if (!r.width || !r.height) return;
@@ -678,7 +697,57 @@ export default function LiveUse({
     }
   };
 
+  function stopLive() {
+    streamRef.current?.stop?.();
+    streamRef.current = null;
+    clearTimeout(refreshTimer.current);
+    captureAbortRef.current?.abort();
+  }
+
+  function startLive() {
+    stopLive();
+    if (!autoRef.current || !mountedRef.current || document.hidden) return;
+    const { resolution, fps } = liveSettingsRef.current;
+    if (window.WebSocket && window.createImageBitmap) {
+      const url = liveUrl({
+        monitor: monitorIdRef.current,
+        resolution,
+        fps,
+        level: Math.min(5, liveProfileRef.current + 1),
+        proto: 2,
+      });
+      streamRef.current = openLive(url, canvasRef.current, {
+        onGeometry: (frame) => {
+          replaceShot(frame);
+          setStatus({ text: "Live.", state: "idle" });
+        },
+        onFailure: (expired) => {
+          streamRef.current = null;
+          setLiveStats(null);
+          if (expired) return onLogout();
+          queueAutoRefresh(120);
+        },
+        onStats: (stats) => {
+          if (mountedRef.current) setLiveStats(stats);
+        },
+        onPrivacy: (state) => {
+          if (mountedRef.current) setPrivacyOn(Boolean(state.enabled));
+        },
+        onClipboard: async (data) => {
+          if (!mountedRef.current || !data?.enabled || !data?.text) return;
+          if (data.hash && data.hash === handledHashRef.current) return;
+          if (data.hash) handledHashRef.current = data.hash;
+          const autoCopied = document.hasFocus?.() ? await copyTextToClipboard(data.text) : false;
+          if (mountedRef.current) setPcClip({ text: data.text, copied: autoCopied });
+        },
+      });
+    } else {
+      queueAutoRefresh();
+    }
+  }
+
   function queueAutoRefresh(delay = 0) {
+    if (streamRef.current || document.hidden) return;
     clearTimeout(refreshTimer.current);
     if (!autoRef.current || !mountedRef.current) return;
     refreshTimer.current = setTimeout(runAutoRefresh, Math.max(0, delay));
@@ -705,7 +774,7 @@ export default function LiveUse({
         maxWidth: profile.maxWidth,
         signal: controller.signal,
       });
-      if (!mountedRef.current || !autoRef.current) {
+      if (!mountedRef.current || !autoRef.current || controller.signal.aborted) {
         revokeScreenshot(data);
         return;
       }
@@ -737,7 +806,8 @@ export default function LiveUse({
         setStatus({ text: err.message || "Live refresh failed; retrying.", state: "error" });
       }
     } finally {
-      if (captureAbortRef.current === controller) captureAbortRef.current = null;
+      if (captureAbortRef.current !== controller) return;
+      captureAbortRef.current = null;
       if (autoRef.current && inputPendingRef.current === 0) {
         const elapsed = performance.now() - started;
         queueAutoRefresh(Math.max(10, targetInterval - elapsed));
@@ -749,19 +819,17 @@ export default function LiveUse({
     const next = !autoRef.current;
     autoRef.current = next;
     setAuto(next);
-    clearTimeout(refreshTimer.current);
-    captureAbortRef.current?.abort();
-    captureAbortRef.current = null;
+    stopLive();
     if (next) {
       liveProfileRef.current = initialLiveProfile();
       adaptiveStatsRef.current = { fast: 0, slow: 0 };
       const current = liveSettingsRef.current;
       const label = current.resolution === "auto" ? "adaptive" : `${current.resolution}p`;
       setStatus({ text: `Live updates: ${label}, up to ${current.fps} FPS.`, state: "idle" });
-      queueAutoRefresh(0);
+      startLive();
     } else {
       setStatus({ text: "Auto updates off.", state: "idle" });
-      setTimeout(doRefresh, 0);
+      doRefresh(true);
     }
   };
 
@@ -781,7 +849,11 @@ export default function LiveUse({
     setStatus({ text: "Sending…", state: "busy" });
     try {
       if (autoRef.current) {
-        await sendInput(withMonitor);
+        if (streamRef.current?.isOpen?.()) {
+          await streamRef.current.sendInput(withMonitor);
+        } else {
+          await sendInput(withMonitor);
+        }
         if (!mountedRef.current) return;
         if (commandSeq === commandSeqRef.current) {
           setStatus({ text: label || "Sent.", state: "idle" });
@@ -789,7 +861,7 @@ export default function LiveUse({
         return true;
       }
       const data = await sendInputAndCapture(withMonitor);
-      if (!mountedRef.current) {
+      if (!mountedRef.current || autoRef.current || withMonitor.monitor_id !== monitorIdRef.current) {
         revokeScreenshot(data);
         return;
       }
@@ -832,9 +904,22 @@ export default function LiveUse({
 
   const aimXY = () => pointXY(crosshair.current);
 
+  const triggerRipple = () => {
+    const img = screenElement();
+    const cont = containerRef.current;
+    if (!img || !cont) return;
+    const ir = img.getBoundingClientRect();
+    const cr = cont.getBoundingClientRect();
+    const { fx, fy } = crosshair.current;
+    const id = Date.now() + Math.random();
+    setRipple({ id, x: ir.left - cr.left + fx * ir.width, y: ir.top - cr.top + fy * ir.height });
+    setTimeout(() => setRipple((cur) => (cur?.id === id ? null : cur)), 450);
+  };
+
   const sendClick = () => {
     const xy = aimXY();
     if (!xy) return;
+    triggerRipple();
     send(
       { action: "click", x: xy.x, y: xy.y, button, double: doubleClick },
       doubleClick ? "Double-click sent." : "Click sent.",
@@ -1000,12 +1085,16 @@ export default function LiveUse({
     view.current = { scale: 1, tx: 0, ty: 0 };
     setPct(100);
     if (autoRef.current) {
-      captureAbortRef.current?.abort();
-      queueAutoRefresh(0);
+      if (streamRef.current?.isOpen?.()) {
+        streamRef.current.setConfig({ monitor: parsed });
+      } else {
+        captureAbortRef.current?.abort();
+        startLive();
+      }
     }
     requestAnimationFrame(() => {
       apply(true);
-      if (!autoRef.current) doRefresh();
+      if (!autoRef.current) doRefresh(true);
     });
   };
 
@@ -1057,6 +1146,8 @@ export default function LiveUse({
     let lastHash = "";
     let primed = false;
     const poll = async () => {
+      // Real-time clipboard push arrives over WebSocket when live is open.
+      if (streamRef.current?.isOpen?.()) return;
       try {
         const data = await getClipboard();
         if (!active) return;
@@ -1296,11 +1387,7 @@ export default function LiveUse({
   }, []);
 
   // Reconnect the stream after the phone returns from the background. Mobile
-  // browsers freeze or drop the MJPEG connection while the tab is hidden (the
-  // user switches apps), and the <img> keeps a dead socket — showing a black
-  // frame with no error event — until streaming is toggled off/on by hand.
-  // Re-issuing the stream URL with a fresh nonce forces a clean reconnect; when
-  // not streaming we just pull one fresh frame so a stale shot isn't left up.
+  // release the live connection in the background and reconnect on resume.
   useEffect(() => {
     let wasHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
     // After the phone wakes, the Tailscale tunnel may take a moment to
@@ -1310,7 +1397,7 @@ export default function LiveUse({
     const recover = async () => {
       setStatus({ text: "Reconnecting…", state: "busy" });
       for (let attempt = 0; attempt < 4; attempt++) {
-        if (!mountedRef.current || document.visibilityState !== "visible") return;
+        if (!mountedRef.current || autoRef.current || document.visibilityState !== "visible") return;
         if (await doRefresh(true)) return;
         await new Promise((r) => setTimeout(r, 700));
       }
@@ -1320,17 +1407,17 @@ export default function LiveUse({
       if (!wasHidden) return;
       wasHidden = false;
       if (autoRef.current) {
-        captureAbortRef.current?.abort();
-        captureAbortRef.current = null;
         setStatus({ text: "Reconnecting live updates…", state: "busy" });
-        queueAutoRefresh(0);
+        startLive();
       } else {
         recover();
       }
     };
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") wasHidden = true;
-      else resume();
+      if (document.hidden) {
+        wasHidden = true;
+        stopLive();
+      } else resume();
     };
     const onPageShow = (e) => {
       if (e.persisted) {
@@ -1352,13 +1439,16 @@ export default function LiveUse({
     mountedRef.current = true;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    doRefresh(); // first fresh frame
+    if (autoRef.current) {
+      startLive();
+    } else {
+      doRefresh(); // first fresh frame
+    }
     return () => {
       mountedRef.current = false;
       autoRef.current = false;
       document.body.style.overflow = prevOverflow;
-      clearTimeout(refreshTimer.current);
-      captureAbortRef.current?.abort();
+      stopLive();
       ownedShotUrlsRef.current.forEach((url) => revokeScreenshot({ image: url }));
       ownedShotUrlsRef.current.clear();
     };
@@ -1381,7 +1471,12 @@ export default function LiveUse({
           overscrollBehavior: "none",
         }}
       >
-        {shot ? (
+        <canvas
+          ref={canvasRef}
+          aria-label="Live computer screen"
+          className={shot?.live ? "max-h-full max-w-full origin-center will-change-transform" : "hidden"}
+        />
+        {shot?.live ? null : shot ? (
           <img
             ref={imgRef}
             src={shot.image}
@@ -1401,6 +1496,13 @@ export default function LiveUse({
         )}
 
         {/* Aim — lines crossing at the click point (don't receive touch). */}
+        {ripple && (
+          <div
+            key={ripple.id}
+            className="peek-ripple pointer-events-none absolute left-0 top-0 h-8 w-8 rounded-full border border-ink/90"
+            style={{ left: `${ripple.x}px`, top: `${ripple.y}px` }}
+          />
+        )}
         {!dockHidden && (
           <>
             <div ref={hLineRef} className="pointer-events-none absolute inset-x-0 top-0 h-px bg-ink/50 shadow-[0_0_0_0.5px_rgba(0,0,0,0.55)]" />
@@ -1428,7 +1530,7 @@ export default function LiveUse({
       {/* Top bar — outside the transform, always reachable. */}
       <div
         ref={topbarRef}
-        className="pointer-events-none absolute inset-x-0 top-0 z-10 flex flex-col gap-1.5 bg-gradient-to-b from-black/90 via-black/55 to-transparent px-3 pb-6 pt-[calc(0.55rem+env(safe-area-inset-top))] sm:px-5"
+        className="peek-topbar pointer-events-none absolute inset-x-0 top-0 z-10 flex flex-col gap-1.5 bg-gradient-to-b from-black/90 via-black/55 to-transparent px-3 pb-6 pt-[calc(0.55rem+env(safe-area-inset-top))] sm:px-5"
       >
         <div className="flex items-center justify-between gap-2">
           {onClose ? (
@@ -1495,7 +1597,11 @@ export default function LiveUse({
               {pct}%
             </button>
             <button
-              onClick={() => doRefresh(true)}
+              onClick={() =>
+                autoRef.current
+                  ? (streamRef.current?.isOpen?.() ? streamRef.current.requestKeyframe() : startLive())
+                  : doRefresh(true)
+              }
               disabled={busy}
               className="grid h-12 w-16 place-items-center rounded-[2px] border border-line-strong bg-ink/10 text-ink transition-colors hover:bg-ink/15 disabled:opacity-50"
               aria-label="Refresh screen now"
@@ -1537,6 +1643,11 @@ export default function LiveUse({
         <div className="flex min-w-0 items-center gap-2 font-mono text-[0.66rem] text-silver">
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${spark}`} />
           <span className="truncate">{status.text}</span>
+          {auto && liveStats && (
+            <span className="hidden shrink-0 rounded-[2px] border border-line/80 bg-black/45 px-1.5 py-0.5 text-[0.58rem] tabular-nums uppercase tracking-stamp text-muted sm:inline">
+              {liveStats.fps} fps · {liveStats.kbps} KB/s{liveStats.crisp ? " · hd" : ""}
+            </span>
+          )}
           {!dockHidden && (
             <span className="ml-auto flex shrink-0 items-center gap-1.5 uppercase tracking-stamp text-faint">
               <span>aim</span>
@@ -1551,11 +1662,11 @@ export default function LiveUse({
       {showOptions && (
         <>
           <button
-            className="absolute inset-0 z-20 bg-black/30"
+            className="peek-backdrop absolute inset-0 z-20 bg-black/35"
             onClick={() => setShowOptions(false)}
             aria-label="Close live options"
           />
-          <div className="absolute right-3 z-30 w-[min(330px,calc(100vw-1.5rem))] rounded-[3px] border border-line-strong bg-panel-solid p-4 shadow-[0_18px_55px_rgba(0,0,0,0.72)]"
+          <div className="peek-options absolute right-3 z-30 w-[min(330px,calc(100vw-1.5rem))] rounded-[3px] border border-line-strong bg-panel-solid p-4 shadow-[0_18px_55px_rgba(0,0,0,0.72)]"
             style={{ top: "calc(4.2rem + env(safe-area-inset-top))" }}
             role="dialog"
             aria-label="Live options"
@@ -1595,8 +1706,8 @@ export default function LiveUse({
 
             <fieldset className="mt-4">
               <legend className="mb-2 font-mono text-[0.62rem] uppercase tracking-stamp text-muted">Frame rate</legend>
-              <div className="grid grid-cols-2 gap-1.5">
-                {[10, 24].map((value) => (
+              <div className="grid grid-cols-3 gap-1.5">
+                {[10, 24, 30].map((value) => (
                   <button
                     key={value}
                     type="button"
@@ -1668,7 +1779,7 @@ export default function LiveUse({
       {dockHidden && (
         <button
           onClick={() => setDockHidden(false)}
-          className="absolute inset-x-0 z-20 mx-auto flex w-max animate-rise items-center gap-2 rounded-full border border-line-strong bg-panel-solid px-5 py-3 font-mono text-[0.66rem] uppercase tracking-stamp text-silver shadow-[0_10px_30px_rgba(0,0,0,0.5)] transition-colors hover:text-ink"
+          className="peek-pill absolute inset-x-0 z-20 mx-auto flex w-max items-center gap-2 rounded-full border border-line-strong bg-panel-solid px-5 py-3 font-mono text-[0.66rem] uppercase tracking-stamp text-silver shadow-[0_10px_30px_rgba(0,0,0,0.5)] transition-all hover:border-ink/60 hover:text-ink active:scale-95"
           style={{ bottom: `calc(0.9rem + env(safe-area-inset-bottom) + ${kbInset}px)` }}
           aria-label="Show controls"
         >
@@ -1680,10 +1791,13 @@ export default function LiveUse({
       {/* Control dock. */}
       <div
         ref={dockRef}
-        className="absolute inset-x-0 bottom-0 z-20 overflow-x-hidden border-t border-line-strong bg-panel-solid pb-[calc(0.5rem+env(safe-area-inset-bottom))] pt-1"
+        data-hidden={dockHidden ? "true" : "false"}
+        aria-hidden={dockHidden}
+        className="peek-dock absolute inset-x-0 bottom-0 z-20 overflow-x-hidden border-t border-line-strong bg-panel-solid pb-[calc(0.5rem+env(safe-area-inset-bottom))] pt-1"
         style={{
-          transform: `translateY(${kbInset ? -kbInset : 0}px)`,
-          display: dockHidden ? "none" : undefined,
+          transform: dockHidden
+            ? "translateY(105%)"
+            : `translateY(${kbInset ? -kbInset : 0}px)`,
         }}
       >
         {/* Grab handle — tap to hide the dock and reveal the full screen. */}
@@ -1724,6 +1838,7 @@ export default function LiveUse({
             </TabButton>
           </div>
 
+          <div key={tab} className="peek-tab">
           {tab === "mouse" && (
             <div className="flex flex-col gap-2.5">
               <Segmented
@@ -1902,6 +2017,7 @@ export default function LiveUse({
               )}
             </div>
           )}
+          </div>
         </div>
       </div>
     </div>

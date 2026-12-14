@@ -43,7 +43,7 @@ module.exports = {
           to: { opacity: "1", filter: "none" },
         },
         rise: {
-          from: { opacity: "0", transform: "translateY(16px)" },
+          from: { opacity: "0", transform: "translateY(9px)" },
           to: { opacity: "1", transform: "none" },
         },
         // A light sweep across the dark plate — like an enlarger scanning the
@@ -55,9 +55,9 @@ module.exports = {
         },
       },
       animation: {
-        fadein: "fadein 320ms ease both",
+        fadein: "fadein 160ms ease both",
         develop: "develop 620ms cubic-bezier(0.2,0.7,0.2,1) both",
-        rise: "rise 260ms cubic-bezier(0.2,0.8,0.2,1) both",
+        rise: "rise 175ms cubic-bezier(0.2,0.8,0.2,1) both",
         shimmer: "shimmer 1.6s ease-in-out infinite",
         "shimmer-slow": "shimmer 3.2s ease-in-out infinite",
       },
