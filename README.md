@@ -20,10 +20,6 @@ technical.**
 - **Windows** — download `Peek-Remote-...-Setup.exe` and run it. The installer
   asks for administrator approval once so Peek Remote can later start elevated
   without asking every time.
-- **macOS (Apple Silicon)** — download `Peek-Remote-...-arm64.dmg`, open it, and
-  drag the app to Applications. The build is currently unsigned, so the first
-  time you open it, **right-click the app → Open** (or allow it in System
-  Settings → Privacy & Security).
 
 The app updates itself from inside (see [Updates](#updates)), so you only ever
 download it once.
@@ -106,6 +102,12 @@ You can re-run this guide anytime from **Settings → Re-run setup**.
    - **Use ready-made shortcuts** (Copy, Paste, switch apps, etc.).
    - **Put the computer to sleep** with a short cancel window.
 
+On Android, open **Controls → Mouse → Touchpad**. Slide one finger on the
+lower pad to move the pointer. The magnified view above the pad shows where
+the click will land. Tap once for a left click, tap with two fingers or hold
+for a right click, and slide two fingers vertically to scroll. Pinch the
+remote screen to zoom. Select **Click** or **Drag** to return to precision aim.
+
 The QR refreshes on a timer for safety. If it expires, tap **New QR** or just
 reopen the app — it generates a fresh one.
 
@@ -151,10 +153,6 @@ like a key to your computer:
 > **Windows tip:** the installed app creates elevated Task Scheduler entries
 > during setup. That lets Peek Remote control administrator windows (like Task
 > Manager) without a UAC prompt every time it opens.
->
-> **macOS tip:** the first time you control your Mac, approve **Screen
-> Recording** and **Accessibility** for Peek Remote in System Settings → Privacy
-> & Security.
 
 ---
 ---
@@ -239,8 +237,11 @@ hand. In GitHub: **Actions → "Build & Release" → Run workflow**.
 - Each run computes the next version automatically: **latest release + 0.0.1**
   (choose `minor`/`major` from the dropdown to jump further).
 - It then builds the Next.js frontend, the PyInstaller backend, and the Electron
-  installers for Windows and macOS, and publishes a GitHub Release with
+  Windows installer, plus the Android APK, and publishes a GitHub Release with
   auto-update metadata. Clients see the update in-app.
+- Pushes to `main` publish stable releases; pushes to `testing` publish
+  `vX.Y.Z-testing.N` pre-releases. Each installed app (desktop and Android)
+  only updates from its own channel.
 - Need an **exact** version once? Set it in `desktop/package.json` (higher than
   the latest release) and run the workflow — that version is used as-is.
 - Uncheck **publish** in the dropdown for a test build (uploads installers as
@@ -249,10 +250,9 @@ hand. In GitHub: **Actions → "Build & Release" → Run workflow**.
 `.github/workflows/release.yml` drives all of this.
 
 - **Windows** auto-update works out of the box (unsigned is fine).
-- **macOS** auto-update requires a signed, notarized build. Add the signing
-  secrets (`CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_ID`,
-  `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`) to the repo to enable it;
-  otherwise distribute the new `.dmg` manually.
+- **Android** APKs are signed with the release keystore stored in the
+  `ANDROID_KEYSTORE_*` repo secrets; keep that keystore, or installed phones
+  can no longer update in place.
 
 ### Backend configuration (advanced)
 
@@ -285,8 +285,6 @@ the environment or a `.env` file:
 - **Input doesn't work in some windows (Windows)** — use the installed Windows
   app, not `npm start`; the installer creates the elevated launch task needed to
   control administrator windows.
-- **Input/capture blocked (macOS)** — grant Screen Recording and Accessibility
-  permissions.
 
 ## License
 

@@ -27,7 +27,8 @@
   --mono: ui-monospace, "Cascadia Code", "Consolas", "SF Mono", monospace;
 
   --topbar-h: 50px;
-  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.22, 1.25, 0.36, 1);
 
   color-scheme: dark;
 }
@@ -123,15 +124,25 @@ body::before {
   border-radius: 50%;
   display: inline-block;
   flex: none;
+  transition: background 240ms var(--ease), transform 240ms var(--ease-spring), box-shadow 240ms var(--ease);
 }
 .dot-idle {
   background: var(--faint);
 }
 .dot-ok {
   background: var(--ok);
+  box-shadow: 0 0 10px rgba(143, 184, 154, 0.45);
 }
 .dot-warn {
   background: var(--danger);
+}
+.dot-pulse {
+  animation: dotReady 540ms var(--ease) both;
+}
+@keyframes dotReady {
+  0% { transform: scale(0.7); box-shadow: 0 0 0 0 rgba(143, 184, 154, 0.65); }
+  55% { transform: scale(1.22); box-shadow: 0 0 0 8px rgba(143, 184, 154, 0); }
+  100% { transform: scale(1); box-shadow: 0 0 10px rgba(143, 184, 154, 0.45); }
 }
 
 /* ---- App shell + view transitions ---- */
@@ -237,11 +248,12 @@ h1.display {
   border: 1px solid var(--line-strong);
   flex: none;
   transition: background 0.3s var(--ease), border-color 0.3s var(--ease),
-    box-shadow 0.3s var(--ease);
+    box-shadow 0.3s var(--ease), transform 0.28s var(--ease-spring);
 }
 .step-dot.is-active {
   background: var(--ink);
   border-color: var(--ink);
+  transform: scale(1.15);
   box-shadow: 0 0 0 4px rgba(247, 248, 250, 0.08);
 }
 .step-dot.is-active + .rail-label {
@@ -456,6 +468,10 @@ h1.display {
   color: var(--ink);
   text-decoration: underline;
 }
+.phone-link-accent {
+  color: var(--ink);
+  font-weight: 600;
+}
 
 /* welcome chips */
 .chips {
@@ -538,6 +554,10 @@ h1.display {
   padding: 22px;
   margin-bottom: 16px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+  transition: border-color 220ms var(--ease), box-shadow 260ms var(--ease);
+}
+.card:hover {
+  border-color: rgba(247, 248, 250, 0.16);
 }
 .card-title {
   text-transform: uppercase;
@@ -580,15 +600,16 @@ h1.display {
   border: 1px solid var(--line-strong);
   background: transparent;
   color: var(--text);
-  transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease,
-    box-shadow 0.15s ease;
+  transition: transform 140ms var(--ease-spring), background 160ms var(--ease),
+    border-color 160ms var(--ease), box-shadow 180ms var(--ease);
 }
 .btn:hover {
   background: var(--panel-strong);
   border-color: var(--ink);
+  transform: translateY(-1px);
 }
 .btn:active {
-  transform: translateY(1px);
+  transform: scale(0.97) translateY(0);
 }
 .btn:disabled {
   opacity: 0.45;
@@ -626,6 +647,13 @@ h1.display {
 .connect-card .actions-row {
   justify-content: space-between;
   flex-wrap: nowrap;
+  gap: 6px;
+}
+.connect-card .actions-row .btn {
+  flex: 1 1 0;
+  padding-left: 8px;
+  padding-right: 8px;
+  white-space: nowrap;
 }
 .nav-row {
   display: flex;
@@ -676,6 +704,24 @@ h1.display {
 }
 .pin-cell.is-reveal {
   transform: translateY(-1px);
+}
+.pin-cell.is-pop {
+  animation: pinCellPop 220ms var(--ease-spring) both;
+}
+.pin-shake {
+  animation: pinShake 340ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+@keyframes pinCellPop {
+  0% { transform: scale(0.88); }
+  60% { transform: scale(1.06); }
+  100% { transform: scale(1); }
+}
+@keyframes pinShake {
+  0%, 100% { transform: translateX(0); }
+  18% { transform: translateX(-8px); }
+  38% { transform: translateX(7px); }
+  58% { transform: translateX(-5px); }
+  78% { transform: translateX(3px); }
 }
 /* the cell the caret is on, while focused */
 .pin-box:focus-within .pin-cell.is-next {
@@ -813,7 +859,10 @@ h1.display {
   height: 16px;
   border-radius: 50%;
   background: var(--silver);
-  transition: transform 0.15s ease, background 0.15s ease;
+  transition: transform 220ms var(--ease-spring), background 160ms var(--ease), width 160ms var(--ease);
+}
+.switch:active::after {
+  width: 19px;
 }
 .switch:checked {
   background: var(--ink);
@@ -822,6 +871,9 @@ h1.display {
 .switch:checked::after {
   transform: translateX(18px);
   background: #08080a;
+}
+.switch:checked:active::after {
+  transform: translateX(15px);
 }
 
 /* ---- QR / connect ---- */
@@ -837,7 +889,21 @@ h1.display {
   padding: 13px;
   display: grid;
   place-items: center;
+  position: relative;
+  overflow: hidden;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  transition: transform 240ms var(--ease), box-shadow 240ms var(--ease);
+}
+.qr-wrap:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.6);
+}
+.qr-wrap.qr-develop svg {
+  animation: qrDevelop 440ms var(--ease) both;
+}
+@keyframes qrDevelop {
+  0% { opacity: 0.15; transform: scale(0.94); filter: blur(4px); }
+  100% { opacity: 1; transform: scale(1); filter: blur(0); }
 }
 .qr-wrap svg {
   width: 100%;
@@ -938,6 +1004,15 @@ a {
   border-radius: 8px;
   background: var(--panel);
   padding: 14px;
+  animation: riseFade 300ms var(--ease) var(--row-delay, 0ms) both;
+  transition: border-color 180ms var(--ease), opacity 200ms var(--ease), transform 220ms var(--ease);
+}
+.device-row:hover {
+  border-color: var(--line-strong);
+}
+.device-row.is-removing {
+  opacity: 0;
+  transform: translateX(18px) scale(0.97);
 }
 .device-main {
   min-width: 0;

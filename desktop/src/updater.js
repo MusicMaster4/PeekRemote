@@ -7,14 +7,28 @@ const { app } = require("electron");
  * renderer cannot show a stale "available" banner while electron-updater has no
  * checked update ready to download.
  */
+function detectChannel(version) {
+  return /-testing(?:\.|$)/i.test(String(version || "")) ? "testing" : "main";
+}
+
 function setupUpdater(getWindow) {
+  const channel = detectChannel(app.getVersion());
   if (!app.isPackaged) {
-    return makeDevStub();
+    return makeDevStub(channel);
   }
 
   const { autoUpdater } = require("electron-updater");
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = true;
+  if (channel === "testing") {
+    autoUpdater.allowPrerelease = true;
+    autoUpdater.channel = "testing";
+  } else {
+    // Leave `channel` at its default ("latest"): assigning it would also flip
+    // allowDowngrade on, which could roll stable users back to older builds.
+    autoUpdater.allowPrerelease = false;
+  }
+  autoUpdater.allowDowngrade = false;
 
   let status = { state: "idle" };
   let availableInfo = null;
@@ -142,26 +156,32 @@ function setupUpdater(getWindow) {
     },
 
     status() {
-      return status;
+      return { ...status, channel };
+    },
+    channel() {
+      return channel;
     },
   };
 }
 
-function makeDevStub() {
+function makeDevStub(channel = "main") {
   return {
     async check() {
-      return { ok: true, version: null, updateAvailable: false, dev: true, state: "dev" };
+      return { ok: true, version: null, updateAvailable: false, dev: true, state: "dev", channel };
     },
     async download() {
-      return { ok: false, message: "Updates are only available in the installed app." };
+      return { ok: false, message: "Updates are only available in the installed app.", channel };
     },
     quitAndInstall() {
-      return { ok: false, message: "Updates are only available in the installed app." };
+      return { ok: false, message: "Updates are only available in the installed app.", channel };
     },
     status() {
-      return { state: "dev" };
+      return { state: "dev", channel };
+    },
+    channel() {
+      return channel;
     },
   };
 }
 
-module.exports = { setupUpdater };
+module.exports = { setupUpdater, detectChannel };

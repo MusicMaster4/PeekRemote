@@ -123,7 +123,7 @@ _KEY_PHRASES = (
 
 _KEY_SEPARATOR_RE = re.compile(r"[\s+\-\u2010-\u2015\u2212]+")
 _KEY_FALLBACK_SEPARATOR_RE = re.compile(r"[_\s+\-\u2010-\u2015\u2212]+")
-_HOTKEY_PAUSE_SECONDS = 0.05
+_HOTKEY_PAUSE_SECONDS = 0.018
 
 if _PYNPUT_OK:
     _BUTTONS = {
@@ -326,6 +326,15 @@ def _resolve_key(name: str):
     if len(key) == 1:
         return KeyCode.from_char(key)
     raise ValueError(f"Tecla desconhecida: {name!r}")
+
+
+def move(x: int, y: int) -> None:
+    _require()
+    if _IS_WINDOWS:
+        _win_move_mouse(x, y)
+        return
+    mouse, _ = _controllers()
+    mouse.position = _clamp_xy(x, y)
 
 
 def click(x: int, y: int, button: str = "left", double: bool = False) -> None:
@@ -603,10 +612,10 @@ if _IS_WINDOWS:
         count = 2 if double else 1
         for index in range(count):
             _win_mouse_event(down)
-            time.sleep(0.025)
+            time.sleep(0.012)
             _win_mouse_event(up)
             if index + 1 < count:
-                time.sleep(0.04)
+                time.sleep(0.025)
 
     def _win_drag(
         x1: int,
@@ -624,7 +633,7 @@ if _IS_WINDOWS:
         interval = duration / steps
 
         _win_move_mouse(*start)
-        time.sleep(0.05)
+        time.sleep(0.018)
         _win_mouse_event(down)
         try:
             for index in range(1, steps + 1):

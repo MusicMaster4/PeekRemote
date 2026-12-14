@@ -4,11 +4,13 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import platform
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -21,13 +23,13 @@ from typing import Literal
 
 from asyncio.subprocess import PIPE, Process
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import WebSocket, WebSocketDisconnect, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
-from . import clipboard, connect, devices, privacy, remote_input
+from . import live, clipboard, connect, devices, privacy, remote_input
 from .config import settings
 from .power import suspend_computer
 from .screenshot import capture_screen, list_monitors, monitor_for_id
@@ -82,6 +84,7 @@ def _host_os() -> str:
 
 
 HOST_OS = _host_os()
+HOST_NAME = socket.gethostname() or "My Computer"
 
 
 def _hidden_subprocess_kwargs() -> dict:
@@ -150,8 +153,11 @@ async def add_security_headers(request: Request, call_next):
             request.scope["root_path"] = f"{request.scope.get('root_path', '')}{base}"
 
     response = await call_next(request)
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Pragma"] = "no-cache"
+    if request.scope["path"].startswith("/_next/static/") and response.status_code == 200:
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+    else:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -200,8 +206,23 @@ class ClipboardSyncRequest(BaseModel):
 MAX_INPUT_TEXT_CHARS = 256_000
 
 
+class PairQrRequest(BaseModel):
+    token: str = Field(..., min_length=10, max_length=256)
+    device_name: str = Field("", max_length=60)
+
+
+class PairPinRequest(BaseModel):
+    pin: str = Field(..., pattern=r"^\d{6}$")
+    device_name: str = Field("", max_length=60)
+
+    @field_validator("pin")
+    @classmethod
+    def normalize_pin(cls, value: str) -> str:
+        return value.strip()
+
+
 class InputRequest(BaseModel):
-    action: Literal["click", "drag", "scroll", "key", "hotkey", "text"]
+    action: Literal["click", "move", "drag", "scroll", "key", "hotkey", "text"]
     x: int = 0
     y: int = 0
     x2: int = 0
@@ -290,7 +311,7 @@ def _ensure_owner() -> None:
     oldest.is_owner = True
 
 
-def _create_session(request: Request) -> str:
+def _create_session(request: Request, *, forced_device_id: str | None = None) -> str:
     """Cria uma sessão. A primeira (quando não há dono) vira a dona."""
     _purge_expired_sessions()
     token = secrets.token_urlsafe(32)
@@ -298,7 +319,7 @@ def _create_session(request: Request) -> str:
     is_owner = not any(s.is_owner for s in active_sessions.values())
     user_agent = request.headers.get("user-agent", "") or ""
     client_ip = _client_key(request)
-    device_id = request.cookies.get(DEVICE_COOKIE_NAME) or ""
+    device_id = forced_device_id or request.cookies.get(DEVICE_COOKIE_NAME) or ""
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", device_id):
         # Sem cookie válido (ex.: primeiro acesso via QR não envia cookies
         # SameSite): tenta reconhecer o aparelho pela impressão IP + user-agent
@@ -322,7 +343,55 @@ def _create_session(request: Request) -> str:
     return token
 
 
-def _current_session(request: Request) -> SessionInfo | None:
+def _bearer_token(request: Request | WebSocket) -> str | None:
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        return token or None
+    return None
+
+
+def _session_from_device_token(request: Request | WebSocket, device_token: str) -> SessionInfo | None:
+    device = devices.find_device_by_token(device_token)
+    if device is None:
+        return None
+    device_id = str(device.get("id") or "")
+    if not device_id:
+        return None
+    _purge_expired_sessions()
+    # Reuse an existing live session bound to this persistent device token.
+    for session in active_sessions.values():
+        if session.device_id == device_id and session.token == device_token:
+            session.last_seen = time.time()
+            return session
+    now = time.time()
+    is_owner = not any(s.is_owner for s in active_sessions.values())
+    user_agent = request.headers.get("user-agent", "") or device.get("user_agent", "") or ""
+    client_ip = _client_key(request)
+    devices.touch_device(device_id, user_agent, client_ip)
+    session = SessionInfo(
+        token=device_token,
+        pub_id=secrets.token_urlsafe(6),
+        created_at=now,
+        last_seen=now,
+        client_ip=client_ip,
+        user_agent=user_agent[:200],
+        is_owner=is_owner,
+        device_id=device_id,
+    )
+    active_sessions[device_token] = session
+    return session
+
+
+def _current_session(request: Request | WebSocket) -> SessionInfo | None:
+    bearer = _bearer_token(request)
+    if bearer:
+        _purge_expired_sessions()
+        session = active_sessions.get(bearer)
+        if session is not None:
+            session.last_seen = time.time()
+            return session
+        return _session_from_device_token(request, bearer)
     token = request.cookies.get(AUTH_COOKIE_NAME)
     if not token:
         return None
@@ -551,6 +620,9 @@ def _perform_input(payload: InputRequest) -> None:
     if payload.action == "click":
         x, y = _monitor_xy(payload.x, payload.y, payload.monitor_id)
         remote_input.click(x, y, payload.button, payload.double)
+    elif payload.action == "move":
+        x, y = _monitor_xy(payload.x, payload.y, payload.monitor_id)
+        remote_input.move(x, y)
     elif payload.action == "drag":
         x1, y1 = _monitor_xy(payload.x, payload.y, payload.monitor_id)
         x2, y2 = _monitor_xy(payload.x2, payload.y2, payload.monitor_id)
@@ -704,6 +776,8 @@ async def session_status(request: Request) -> JSONResponse:
             "authenticated": session is not None,
             "is_owner": bool(session and session.is_owner),
             "os": HOST_OS,
+            "host_name": HOST_NAME,
+            "protocol": 2,
         }
     )
 
@@ -753,31 +827,34 @@ async def delete_paired_device(
     request: Request,
     _: SessionInfo | None = Depends(require_desktop_or_owner),
 ) -> JSONResponse:
-    """Remove um aparelho da lista (apenas apaga o registro; não bane nem bloqueia)."""
+    """Remove um aparelho da lista e revoga suas sessoes e token persistente."""
     if not devices.delete_device(device_id):
         raise HTTPException(status_code=404, detail="Device not found.")
+    for tok in [t for t, s in active_sessions.items() if s.device_id == device_id]:
+        active_sessions.pop(tok, None)
+    _ensure_owner()
     _audit("DEVICE_REMOVED", request, device=device_id)
     return JSONResponse({"removed": device_id})
 
 
+def _monitors_payload() -> list[dict]:
+    return [
+        {
+            "id": monitor.id,
+            "label": f"Monitor {monitor.id}",
+            "left": monitor.left,
+            "top": monitor.top,
+            "width": monitor.width,
+            "height": monitor.height,
+            "primary": monitor.primary,
+        }
+        for monitor in list_monitors()
+    ]
+
+
 @app.get("/api/monitors")
 async def monitors(_: str = Depends(require_auth)) -> JSONResponse:
-    return JSONResponse(
-        {
-            "monitors": [
-                {
-                    "id": monitor.id,
-                    "label": f"Monitor {monitor.id}",
-                    "left": monitor.left,
-                    "top": monitor.top,
-                    "width": monitor.width,
-                    "height": monitor.height,
-                    "primary": monitor.primary,
-                }
-                for monitor in list_monitors()
-            ]
-        }
-    )
+    return JSONResponse({"monitors": _monitors_payload()})
 
 
 @app.get("/api/clipboard")
@@ -860,7 +937,7 @@ async def login(payload: LoginRequest, request: Request) -> JSONResponse:
 
 @app.post("/api/logout")
 async def logout(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
-    token = request.cookies.get(AUTH_COOKIE_NAME)
+    token = _bearer_token(request) or request.cookies.get(AUTH_COOKIE_NAME)
     if token:
         active_sessions.pop(token, None)
         _ensure_owner()
@@ -868,6 +945,92 @@ async def logout(request: Request, _: str = Depends(require_auth)) -> JSONRespon
     response = JSONResponse({"message": "Session ended."})
     response.delete_cookie(AUTH_COOKIE_NAME)
     return response
+
+
+def _complete_native_pair(request: Request, device_name: str, audit_event: str) -> JSONResponse:
+    user_agent = request.headers.get("user-agent", "") or ""
+    client_ip = _client_key(request)
+    device_id = (
+        devices.find_device_id_by_fingerprint(user_agent, client_ip)
+        or secrets.token_urlsafe(12)
+    )
+    device_token, device_record = devices.issue_device_token(
+        device_id, user_agent, client_ip, custom_name=device_name
+    )
+    session = _session_from_device_token(request, device_token)
+    _audit(audit_event, request, device=device_id, owner=bool(session and session.is_owner))
+    return JSONResponse(
+        {
+            "ok": True,
+            "device_token": device_token,
+            "device_id": device_id,
+            "device_name": device_record.get("name") or device_record.get("default_name") or "",
+            "is_owner": bool(session and session.is_owner),
+            "os": HOST_OS,
+            "host_name": HOST_NAME,
+            "protocol": 2,
+            "monitors": _monitors_payload(),
+        }
+    )
+
+
+@app.post("/api/pair/qr")
+async def pair_qr(payload: PairQrRequest, request: Request) -> JSONResponse:
+    """Pair a native mobile client by consuming a single-use QR HMAC token."""
+    if not _verify_qr_token(payload.token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="QR code expired or already used. Tap New QR on your PC and try again.",
+        )
+    return _complete_native_pair(request, payload.device_name, "NATIVE_QR_PAIR")
+
+
+@app.post("/api/pair/pin")
+async def pair_pin(payload: PairPinRequest, request: Request) -> JSONResponse:
+    """Pair a native mobile client using the 6-digit PIN (same lockout rules as /api/login)."""
+    client_key = _client_key(request)
+    if client_key in blocked_clients:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This device is blocked until the server restarts.",
+        )
+
+    if not _is_valid_pin(payload.pin):
+        attempts = failed_login_attempts.get(client_key, 0) + 1
+        failed_login_attempts[client_key] = attempts
+        if attempts >= MAX_FAILED_ATTEMPTS:
+            blocked_clients.add(client_key)
+            _audit("LOGIN_BLOCKED", request, attempts=attempts)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This device has been blocked until the server restarts.",
+            )
+        await asyncio.sleep(min(LOGIN_BACKOFF_STEP * attempts, LOGIN_BACKOFF_MAX))
+        _audit("LOGIN_FAILED", request, attempts=attempts)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid PIN.")
+
+    failed_login_attempts.pop(client_key, None)
+    return _complete_native_pair(request, payload.device_name, "NATIVE_PIN_PAIR")
+
+
+@app.post("/api/pair/resume")
+async def pair_resume(request: Request) -> JSONResponse:
+    """Validate a saved native device token and return live host info + monitors."""
+    session = _current_session(request)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Device not paired.")
+    return JSONResponse(
+        {
+            "ok": True,
+            "device_id": session.device_id,
+            "is_owner": session.is_owner,
+            "os": HOST_OS,
+            "host_name": HOST_NAME,
+            "protocol": 2,
+            "monitors": _monitors_payload(),
+            "privacy": _privacy_payload(),
+        }
+    )
 
 
 async def _execute_suspend(job_id: uuid.UUID) -> None:
@@ -954,6 +1117,266 @@ async def handle_raw_screenshot(
         media_type=screenshot.media_type,
         headers=_screenshot_headers(screenshot),
     )
+
+
+async def live_screen(
+    socket: WebSocket,
+    monitor: int = Query(1, ge=1, le=64),
+    resolution: Literal["auto", "480", "720", "1080"] = "auto",
+    fps: int = Query(24, ge=1, le=30),
+    level: int = Query(2, ge=0, le=5),
+    proto: int = Query(1, ge=1, le=2),
+):
+    has_bearer = _bearer_token(socket) is not None
+    if not has_bearer:
+        host = socket.headers.get("host")
+        origin = socket.headers.get("origin")
+        if not host or origin not in (f"https://{host}", f"http://{host}"):
+            await socket.close(code=1008)
+            return
+    session = _current_session(socket)
+    if session is None:
+        await socket.close(code=4401)
+        return
+
+    await socket.accept()
+    encoder = live.LiveEncoder(proto=proto)
+    adaptive = live.AdaptiveQuality(level)
+    cfg = {"monitor": monitor, "resolution": resolution, "fps": fps}
+    # Pending frames in flight: list of (seq, sent_monotonic, byte_len)
+    pending: list[tuple[int, float, int]] = []
+    send_lock = asyncio.Lock()
+    slot_event = asyncio.Event()
+    slot_event.set()
+    wake_capture = asyncio.Event()
+    stop_event = asyncio.Event()
+    input_tasks: set[asyncio.Task] = set()
+
+    async def safe_send_json(obj: dict) -> None:
+        async with send_lock:
+            await socket.send_text(json.dumps(obj, separators=(",", ":")))
+
+    async def safe_send_bytes(data: bytes) -> None:
+        async with send_lock:
+            await socket.send_bytes(data)
+
+    async def run_ws_input(msg_id: object, raw_payload: dict) -> None:
+        try:
+            payload = InputRequest(**raw_payload)
+            await _run_input(payload)
+            wake_capture.set()
+            # Trigger a quick second capture ~70ms later to catch UI animations
+            # triggered by clicks/keys without delaying the first response.
+            async def _follow_up():
+                await asyncio.sleep(0.065)
+                wake_capture.set()
+
+            ft = asyncio.create_task(_follow_up())
+            input_tasks.add(ft)
+            ft.add_done_callback(lambda t: input_tasks.discard(t))
+            if msg_id is not None:
+                await safe_send_json({"t": "in_ok", "id": msg_id})
+        except Exception as exc:
+            if msg_id is not None:
+                try:
+                    await safe_send_json({"t": "in_err", "id": msg_id, "error": str(exc)})
+                except Exception:
+                    pass
+
+    async def reader_loop() -> None:
+        try:
+            while not stop_event.is_set():
+                text = await asyncio.wait_for(socket.receive_text(), timeout=22.0)
+                if not text:
+                    continue
+                # Fast path: compact ACK ("ack" or "a<seq>")
+                if text == "ack" or (text[0] == "a" and text[1:].isdigit()):
+                    ack_seq = int(text[1:]) if text != "ack" else None
+                    idx = 0
+                    if ack_seq is not None:
+                        for i, item in enumerate(pending):
+                            if item[0] == ack_seq:
+                                idx = i
+                                break
+                    if pending:
+                        _, sent, size = pending.pop(idx)
+                        if cfg["resolution"] == "auto":
+                            adaptive.feedback(time.monotonic() - sent, size)
+                    if len(pending) < adaptive.max_in_flight():
+                        slot_event.set()
+                    continue
+
+                if text[0] != "{":
+                    await socket.close(code=1008)
+                    return
+
+                try:
+                    msg = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+
+                kind = msg.get("t")
+                if kind == "ack":
+                    ack_seq = msg.get("seq")
+                    idx = 0
+                    if isinstance(ack_seq, int):
+                        for i, item in enumerate(pending):
+                            if item[0] == ack_seq:
+                                idx = i
+                                break
+                    if pending:
+                        _, sent, size = pending.pop(idx)
+                        if cfg["resolution"] == "auto":
+                            adaptive.feedback(time.monotonic() - sent, size)
+                    if len(pending) < adaptive.max_in_flight():
+                        slot_event.set()
+                elif kind == "in":
+                    msg_id = msg.get("id")
+                    body = {k: v for k, v in msg.items() if k not in ("t", "id")}
+                    body.setdefault("monitor_id", cfg["monitor"])
+                    task = asyncio.create_task(run_ws_input(msg_id, body))
+                    input_tasks.add(task)
+                    task.add_done_callback(lambda t: input_tasks.discard(t))
+                elif kind == "cfg":
+                    new_mon = msg.get("monitor")
+                    if isinstance(new_mon, int) and 1 <= new_mon <= 64 and new_mon != cfg["monitor"]:
+                        cfg["monitor"] = new_mon
+                        encoder.reset()
+                    new_res = msg.get("resolution")
+                    if new_res in ("auto", "480", "720", "1080"):
+                        cfg["resolution"] = new_res
+                    new_fps = msg.get("fps")
+                    if isinstance(new_fps, int) and 1 <= new_fps <= 30:
+                        cfg["fps"] = new_fps
+                    wake_capture.set()
+                elif kind == "keyframe":
+                    encoder.reset()
+                    wake_capture.set()
+                elif kind == "privacy":
+                    cur_session = _current_session(socket)
+                    if cur_session and cur_session.is_owner:
+                        await run_in_threadpool(privacy.set_enabled, bool(msg.get("enabled")))
+                        await safe_send_json({"t": "privacy", **_privacy_payload()})
+                elif kind == "clip_read":
+                    data = await run_in_threadpool(clipboard.read_now)
+                    await safe_send_json({"t": "clip", **data})
+        except (WebSocketDisconnect, OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            stop_event.set()
+            slot_event.set()
+            wake_capture.set()
+
+    async def sender_loop() -> None:
+        last_sent = 0.0
+        last_clip_check = 0.0
+        last_clip_hash = clipboard.latest().get("hash", "")
+        idle = 0
+        try:
+            while not stop_event.is_set():
+                # Enforce adaptive in-flight pipeline bound without busy-looping.
+                max_flight = adaptive.max_in_flight()
+                while len(pending) >= max_flight and not stop_event.is_set():
+                    slot_event.clear()
+                    try:
+                        await asyncio.wait_for(slot_event.wait(), timeout=12.0)
+                    except asyncio.TimeoutError:
+                        await socket.close(code=1013)
+                        stop_event.set()
+                        return
+                if stop_event.is_set():
+                    return
+
+                if not _current_session(socket):
+                    await socket.close(code=4401)
+                    stop_event.set()
+                    return
+
+                started = time.monotonic()
+                wake_capture.clear()
+
+                profile = live.PROFILES.get(cfg["resolution"], live.AUTO[adaptive.level])
+                async with capture_lock:
+                    result = await run_in_threadpool(encoder.capture, cfg["monitor"], profile)
+
+                if result is not None:
+                    frame_bytes, seq, _is_crisp = result
+                    idle = 0
+                    last_sent = time.monotonic()
+                    pending.append((seq, last_sent, len(frame_bytes)))
+                    if len(pending) >= adaptive.max_in_flight():
+                        slot_event.clear()
+                    await safe_send_bytes(frame_bytes)
+                else:
+                    idle += 1
+                    if started - last_sent >= 3.0 and not pending:
+                        hb_bytes, hb_seq = encoder.encode_heartbeat(cfg["monitor"])
+                        last_sent = time.monotonic()
+                        pending.append((hb_seq, last_sent, len(hb_bytes)))
+                        await safe_send_bytes(hb_bytes)
+
+                # Push PC clipboard changes in real time over the open WebSocket.
+                if proto >= 2 and started - last_clip_check >= 0.85:
+                    last_clip_check = started
+                    clip = clipboard.latest()
+                    if clip.get("enabled") and clip.get("hash") and clip["hash"] != last_clip_hash and clip.get("text"):
+                        last_clip_hash = clip["hash"]
+                        await safe_send_json({"t": "clip", **clip})
+
+                # Adaptive sleep: fast during active motion, crisp settle check, low-CPU when idle.
+                if encoder.pending_crisp_full or encoder.pending_crisp_rects:
+                    remaining_crisp = max(
+                        0.02,
+                        live.CRISP_SETTLE_SECONDS - (time.monotonic() - encoder.last_motion_at),
+                    )
+                    interval = min(1 / cfg["fps"], remaining_crisp) if idle == 0 else remaining_crisp
+                elif idle == 0:
+                    interval = 1 / cfg["fps"]
+                elif idle < 6:
+                    interval = max(1 / cfg["fps"], 0.06)
+                elif idle < 20:
+                    interval = 0.14
+                else:
+                    interval = 0.24
+
+                wait_s = max(0.0, started + interval - time.monotonic())
+                if wait_s > 0 and not wake_capture.is_set() and not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(wake_capture.wait(), timeout=wait_s)
+                    except asyncio.TimeoutError:
+                        pass
+        except (WebSocketDisconnect, OSError):
+            pass
+        finally:
+            stop_event.set()
+
+    reader = asyncio.create_task(reader_loop())
+    sender = asyncio.create_task(sender_loop())
+    try:
+        done, pending_tasks = await asyncio.wait(
+            {reader, sender}, return_when=asyncio.FIRST_COMPLETED
+        )
+        stop_event.set()
+        slot_event.set()
+        wake_capture.set()
+        for task in pending_tasks:
+            task.cancel()
+        await asyncio.gather(*pending_tasks, return_exceptions=True)
+        for task in list(input_tasks):
+            task.cancel()
+        if input_tasks:
+            await asyncio.gather(*input_tasks, return_exceptions=True)
+    finally:
+        pass
+
+
+# HTTP middleware does not rewrite WebSocket paths. Accept the prefix both
+# when Tailscale strips it and when the reverse proxy preserves it.
+app.add_api_websocket_route("/api/live", live_screen)
+if settings.public_base_path:
+    app.add_api_websocket_route(_public_path("/api/live"), live_screen)
 
 
 @app.get("/api/screenshots/stream")

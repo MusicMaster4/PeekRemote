@@ -89,29 +89,32 @@
               </div>
             </div>
 
-            <!-- Step 2: Tailscale on your phone -->
+            <!-- Step 2: Set up your phone (Tailscale + Peek Remote APK) -->
             <div class="step" data-step="2" hidden>
               <h1 class="display">Set up your phone</h1>
-              <p class="lead">Add your phone to the same Tailscale network.</p>
+              <p class="lead">Install Tailscale and the native Peek Remote Android app to connect directly.</p>
               <div class="phone-steps">
                 <div class="phone-step">
                   <span class="phone-num">1</span>
-                  <h3 class="phone-title">Install</h3>
-                  <p class="phone-desc">Get the Tailscale app.</p>
+                  <h3 class="phone-title">Tailscale</h3>
+                  <p class="phone-desc">Sign in to the same account and connect.</p>
                   <div class="phone-links">
-                    <button id="ts-ios" class="phone-link">App Store ↗</button>
                     <button id="ts-android" class="phone-link">Google Play ↗</button>
+                    <button id="ts-ios" class="phone-link">App Store ↗</button>
                   </div>
                 </div>
                 <div class="phone-step">
                   <span class="phone-num">2</span>
-                  <h3 class="phone-title">Sign in</h3>
-                  <p class="phone-desc">Same account as this PC.</p>
+                  <h3 class="phone-title">Peek Remote App</h3>
+                  <p class="phone-desc">Download the custom Android APK for ultra-fast native streaming.</p>
+                  <div class="phone-links">
+                    <button id="apk-download-onb" class="phone-link phone-link-accent">Download APK ↗</button>
+                  </div>
                 </div>
                 <div class="phone-step">
                   <span class="phone-num">3</span>
-                  <h3 class="phone-title">Connect</h3>
-                  <p class="phone-desc">Turn Tailscale on.</p>
+                  <h3 class="phone-title">Scan &amp; Link</h3>
+                  <p class="phone-desc">Open the app and scan the pairing QR shown next.</p>
                 </div>
               </div>
             </div>
@@ -188,7 +191,7 @@
             <div class="card connect-card">
               <div class="card-head">
                 <h2 class="card-title mono small muted">Pair your phone</h2>
-                <span class="card-hint mono small faint">Scan with your phone camera</span>
+                <span class="card-hint mono small faint">Scan inside the Peek Remote Android app</span>
               </div>
 
               <div id="qr-wrap" class="qr-wrap">
@@ -207,6 +210,7 @@
               <div class="actions-row">
                 <button id="qr-refresh" class="btn btn-ghost btn-sm">New QR</button>
                 <button id="copy-url" class="btn btn-ghost btn-sm">Copy URL</button>
+                <button id="apk-download-panel" class="btn btn-ghost btn-sm">Android APK ↗</button>
               </div>
             </div>
 

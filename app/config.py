@@ -127,13 +127,13 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("LIVE_MAX_WIDTH"),
     )
     screenshot_cache_ms: int = Field(
-        default=120,
+        default=55,
         ge=0,
         le=1000,
         validation_alias=AliasChoices("SCREENSHOT_CACHE_MS"),
     )
     post_input_capture_delay_ms: int = Field(
-        default=120,
+        default=55,
         ge=0,
         le=1000,
         validation_alias=AliasChoices("POST_INPUT_CAPTURE_DELAY_MS"),

@@ -187,6 +187,12 @@ export async function logout() {
   }
 }
 
+export function liveUrl(options) {
+  const url = new URL(BASE + "/api/live" + query(options), location.href);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url;
+}
+
 export function screenshotStreamUrl({ profile = "live", monitor, fps = 24, nonce = Date.now() } = {}) {
   return `${BASE}/api/screenshots/stream${query({ profile, monitor, fps, n: nonce })}`;
 }
