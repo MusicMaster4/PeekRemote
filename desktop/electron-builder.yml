@@ -25,9 +25,8 @@ extraResources:
     to: icon.png
   - from: assets/privacy/standby.jpg
     to: privacy/standby.jpg
-
-# Auto-update source: GitHub Releases. electron-updater reads latest.yml /
-# latest-mac.yml from the release matching the running version.
+# Auto-update source: GitHub Releases. electron-updater reads latest.yml
+# (stable) or testing.yml (testing pre-releases) from the newest release.
 publish:
   provider: github
   owner: MusicMaster4
@@ -59,28 +58,3 @@ nsis:
   uninstallerIcon: build/icon.ico
   installerHeaderIcon: build/icon.ico
   # Keep user config (in %APPDATA%) across updates — handled automatically.
-
-mac:
-  icon: build/icon.png
-  # arm64 only: CI builds the Python backend for the runner's native arch
-  # (Apple Silicon), so a single-arch app keeps the bundled backend correct
-  # instead of shipping an Intel app with an arm64 backend.
-  target:
-    - target: dmg
-      arch:
-        - arm64
-    - target: zip
-      arch:
-        - arm64
-  category: public.app-category.utilities
-  artifactName: ${productName}-${version}-${arch}.${ext}
-  gatekeeperAssess: false
-  hardenedRuntime: true
-  entitlements: build/entitlements.mac.plist
-  entitlementsInherit: build/entitlements.mac.plist
-  # Unsigned by default (no Apple cert) so the .dmg builds in CI. Signing +
-  # notarization (required for macOS auto-update to apply) switch on
-  # automatically when the Apple secrets are present — see the workflow.
-
-dmg:
-  artifactName: ${productName}-${version}-${arch}.${ext}
