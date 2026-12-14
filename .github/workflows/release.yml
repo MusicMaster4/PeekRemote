@@ -1,6 +1,6 @@
 name: Build & Release
 
-# Self-versioning, dual-channel builds (Windows + macOS + Android APK).
+# Self-versioning, dual-channel builds (Windows + Android APK).
 #
 #   • Push to `main` / `master` → stable release (`vX.Y.Z`, `--latest`),
 #     updates `main` desktop apps (`latest.yml`) and `main` Android APKs (`android-latest.json`).
@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   # Resolve the next version & channel, tag it, and open a draft release up front
-  # so desktop (Windows/macOS) and Android jobs can upload cleanly in parallel.
+  # so the Windows and Android jobs can upload cleanly in parallel.
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -137,16 +137,9 @@ jobs:
           fi
 
   build:
+    name: build (windows)
     needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            name: windows
-          - os: macos-latest
-            name: macos
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -191,9 +184,6 @@ jobs:
         env:
           SECRET_CSC_LINK: ${{ secrets.CSC_LINK }}
           SECRET_CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
-          SECRET_APPLE_PW: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          SECRET_APPLE_TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -n "$SECRET_CSC_LINK" ]; then
             echo "CSC_LINK=$SECRET_CSC_LINK" >> "$GITHUB_ENV"
@@ -204,11 +194,6 @@ jobs:
             echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
             echo "signing: disabled (no certificate)"
           fi
-          if [ -n "$SECRET_APPLE_ID" ]; then
-            echo "APPLE_ID=$SECRET_APPLE_ID" >> "$GITHUB_ENV"
-            echo "APPLE_APP_SPECIFIC_PASSWORD=$SECRET_APPLE_PW" >> "$GITHUB_ENV"
-            echo "APPLE_TEAM_ID=$SECRET_APPLE_TEAM" >> "$GITHUB_ENV"
-          fi
 
       - name: Build & publish desktop app
         working-directory: desktop
@@ -217,27 +202,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # electron-builder does not derive a channel from "-testing.N", so
-          # name it explicitly: testing builds ship testing.yml / testing-mac.yml,
+          # name it explicitly: testing builds ship testing.yml,
           # which is what the testing desktop updater (autoUpdater.channel) reads.
           CHANNEL_ARGS=""
           if [ "${{ needs.version.outputs.channel }}" = "testing" ]; then
             CHANNEL_ARGS="-c.publish.channel=testing"
           fi
           if [ "${{ needs.version.outputs.publish }}" = "true" ]; then
-            npx electron-builder --publish always $CHANNEL_ARGS
+            npx electron-builder --win --publish always $CHANNEL_ARGS
           else
-            npx electron-builder --publish never $CHANNEL_ARGS
+            npx electron-builder --win --publish never $CHANNEL_ARGS
           fi
 
       - name: Upload installers (test builds)
         if: needs.version.outputs.publish != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: peek-remote-${{ matrix.name }}
+          name: peek-remote-windows
           path: |
             dist-electron/*.exe
-            dist-electron/*.dmg
-            dist-electron/*.zip
             dist-electron/*.yml
           if-no-files-found: ignore
 
